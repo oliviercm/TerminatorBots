@@ -2523,13 +2523,20 @@ enum AI_AIM_TYPE {
 ::Left4Bots.AIFuncs.BotThink_WitchVanilla <- function ()
 {
 	local state = WitchVanilla;
+	local wasHoldYield = state.kind && "holdYield" in state && state.holdYield;
 	// Don't compete with scripted MOVEs, explicit holds, or time-critical team rescues.
 	local idle = MoveType == AI_MOVE_TYPE.None || (MoveType == AI_MOVE_TYPE.Order && Paused != 0);
 	if (!idle || Waiting || !CanReset || L4B.Settings.witch_avoidance_radius <= 0 || !L4B.Witches.len() ||
 		((state.kind || CurTime >= state.nextCheck) && L4B.SurvivorsHeldOrIncapped()))
 	{
-		if (state.kind && CanReset)
+		if (state.kind && CanReset && !wasHoldYield)
 			BotReset();
+		else if (idle)
+		{
+			L4B.WitchAvoidance.ReleasePass(self);
+			if (CanReset)
+				state.kind = null;
+		}
 		return;
 	}
 
@@ -2550,7 +2557,10 @@ enum AI_AIM_TYPE {
 			state.combatYield = false;
 		}
 		local stalled = false, endedLeg = false;
-		local retry = state.kind != "hold" || CurTime >= state.retryAt;
+		local holding = planner.IsHolding(state);
+		local blocker = holding ? planner.CurrentBlocker(state.blocker, dangers) : null;
+		local laneOpened = holding && "blockerClosed" in state && state.blockerClosed && (!blocker || !blocker.closed);
+		local retry = laneOpened || state.kind != "hold" || CurTime >= state.retryAt;
 		if (state.kind == "detour")
 		{
 			local distance = (Origin - state.route[state.next]).Length();
@@ -2563,7 +2573,7 @@ enum AI_AIM_TYPE {
 			// lack-of-progress timeout is our indication that this leg may be done.
 			stalled = !state.blocked && CurTime - state.progressAt >= 1.4;
 			endedLeg = !state.blocked && (distance <= planner.BypassArrival || stalled);
-			retry = stalled || (state.blocked && CurTime - state.blockedAt >= 0.4);
+			retry = laneOpened || stalled || (state.blocked && CurTime - state.blockedAt >= 0.4);
 		}
 		local velocity = self.GetVelocity();
 		local intent = null;
@@ -2576,7 +2586,8 @@ enum AI_AIM_TYPE {
 				if (planner.CanResumeFollow(Origin, rejoin, state.blocker, dangers))
 				{
 					planner.DrawFollowTarget(rejoin.target);
-					BotReset(); // Clear the override instead of sending another waypoint MOVE.
+					BotReset(); // No more waypoint MOVEs; keep walking near the cylinder.
+					planner.ApplyWalkPace(self, Origin, null, dangers, CurTime);
 					return;
 				}
 			}
@@ -2588,8 +2599,9 @@ enum AI_AIM_TYPE {
 				else
 					intent = planner.FollowIntent(Origin, velocity, humans);
 			}
-			else if ((state.kind == "hold" || (state.kind == "detour" && (state.blocked || stalled))) &&
-				(stalled || CurTime >= state.nextIntentCheck))
+			else if (rejoin && "exitOnly" in state && state.exitOnly)
+				intent = rejoin;
+			else if ((holding || stalled) && (retry || CurTime >= state.nextIntentCheck))
 			{
 				intent = rejoin ? rejoin : planner.RecoverFollowIntent(Origin, L4B.GetOtherAliveHumanSurvivors(UserId), state.followTarget, dangers);
 				state.nextIntentCheck = CurTime + 0.35;
@@ -2611,20 +2623,33 @@ enum AI_AIM_TYPE {
 				plan = null;
 			}
 		}
-		if (planner.IsHolding(plan) && !wasYielding && planner.ShouldYieldHold(self, Origin, dangers))
+		local holdingNow = planner.IsHolding(plan);
+		if (holdingNow && !wasYielding && planner.ShouldYieldHold(self, Origin, dangers))
 		{
-			if (state.kind)
+			if (state.kind && !wasHoldYield)
 				BotReset();
+			else
+			{
+				state.kind = null;
+				planner.ReleasePass(self);
+			}
 			state.combatYield <- true;
 			return;
 		}
-		planner.UpdatePass(self, Origin, plan, dangers, CurTime);
+		local holdPoint = holdingNow ? planner.HoldPoint(self, Origin, dangers) : null;
+		local holdYield = holdingNow && !holdPoint;
+		planner.UpdatePass(self, Origin, holdYield ? null : plan, dangers, CurTime);
 		if (intent)
 			planner.DrawFollowTarget(intent.target);
 		if (!plan)
 		{
-			if (state.kind)
+			if (state.kind && !wasHoldYield)
+			{
 				BotReset();
+				planner.ApplyWalkPace(self, Origin, null, dangers, CurTime);
+			}
+			else
+				state.kind = null;
 			return;
 		}
 
@@ -2632,10 +2657,21 @@ enum AI_AIM_TYPE {
 			L4B.Logger.Debug("[AI]" + self.GetPlayerName() + " - Vanilla Witch route: " + plan.kind);
 		local blocked = "blocked" in plan && plan.blocked;
 		local wasBlocked = state.kind == "detour" && state.blocked;
-		// Revalidate frequently, but never interrupt a running leg just to repeat its MOVE.
-		if (state.kind != plan.kind || blocked != wasBlocked || (plan.point - state.point).Length() > 5 ||
+		local point = holdPoint ? holdPoint : plan.point;
+		if (holdYield)
+		{
+			if (state.kind && !wasHoldYield)
+			{
+				// Release the engine MOVE once, but keep checking for a valid crossing.
+				Left4Utils.BotCmdReset(self);
+				DelayedReset = false;
+			}
+			state.movePending <- false;
+		}
+		else if (wasHoldYield || state.kind != plan.kind || blocked != wasBlocked || (point - state.point).Length() > 5 ||
 			(plan.kind == "detour" && (state.next != plan.next || stalled)))
 			state.movePending <- true;
+		state.holdYield <- holdYield;
 		if (blocked && !wasBlocked)
 			state.blockedAt <- CurTime;
 		if (plan.kind == "detour" && (state.kind != "detour" || state.route != plan.route || state.next != plan.next || (wasBlocked && !blocked) || stalled))
@@ -2643,9 +2679,7 @@ enum AI_AIM_TYPE {
 			state.progressAt <- CurTime;
 			state.progressDistance <- (Origin - plan.route[plan.next]).Length();
 		}
-		// Keep a safe hold point instead of moving it forward if vanilla inches toward the Witch.
-		if (plan.kind != "hold" || state.kind != "hold" || planner.RouteConflict([Origin, state.point], dangers, true))
-			state.point = plan.point;
+		state.point = point;
 		if (!state.kind)
 			state.nextIntentCheck <- CurTime;
 		if (!state.kind || intent)
@@ -2657,19 +2691,35 @@ enum AI_AIM_TYPE {
 		state.kind = plan.kind;
 		state.heading = plan.heading;
 		state.blocker <- plan.blocker;
+		state.blockerClosed <- plan.blocker && "closed" in plan.blocker && plan.blocker.closed;
 		state.route <- "route" in plan ? plan.route : null;
 		state.next <- "next" in plan ? plan.next : 0;
 		state.bypassGoal <- "bypassGoal" in plan ? plan.bypassGoal : null;
 		state.tail <- "tail" in plan ? plan.tail : null;
+		state.exitOnly <- "exitOnly" in plan && plan.exitOnly;
 		state.blocked <- blocked;
 	}
 
-	if (state.kind)
+	if (state.kind && !("holdYield" in state && state.holdYield))
 	{
-		local holding = state.kind == "hold" || state.blocked;
+		local holding = planner.IsHolding(state);
 		local sendMove = state.movePending || (holding && CurTime >= state.nextMove);
 		if (sendMove)
 		{
+			if (holding && !checkedRoute)
+			{
+				local point = planner.HoldPoint(self, Origin, null);
+				if (!point)
+				{
+					Left4Utils.BotCmdReset(self);
+					planner.UpdatePass(self, Origin, null, planner.LocalLiveCylinders(Origin), CurTime);
+					state.holdYield <- true;
+					state.movePending = false;
+					DelayedReset = false;
+					return;
+				}
+				state.point = point;
+			}
 			Left4Utils.BotCmdMove(self, state.point);
 			state.movePending = false;
 			state.nextMove = CurTime + 0.12; // Only used to refresh a stationary hold.
@@ -2703,7 +2753,16 @@ enum AI_AIM_TYPE {
 	if (!goalChanged && CurTime < previous.nextCheck && !planner.BlockerIsStartled(previous) &&
 		(!planner.IsHolding(previous) || !planner.InsideLiveCylinder(Origin, ignored)) &&
 		(previous.kind != "detour" || (Origin - previous.point).Length() > planner.WaypointRadius))
+	{
+		// The route cache must not also cache the bot's stationary move target.
+		if (planner.IsHolding(previous) && !previous.combatYield)
+		{
+			previous.holdPoint = planner.HoldPoint(self, Origin, null, ignored);
+			previous.holdYield = !previous.holdPoint;
+			planner.ApplyWalkPace(self, Origin, previous.holdYield ? null : previous, planner.LocalLiveCylinders(Origin, ignored), CurTime);
+		}
 		return previous;
+	}
 	local tracked = sameOrder && "blocker" in previous && "ent" in previous.blocker ? previous.blocker.ent : null;
 	local dangers = planner.Observe(self, Origin, CurTime, WitchSightings, ignored, tracked);
 	local wasYielding = sameOrder && previous.combatYield;
@@ -2719,8 +2778,11 @@ enum AI_AIM_TYPE {
 		plan.progressAt <- restart || progressed ? CurTime : previous.progressAt;
 		plan.progressDistance <- restart || progressed ? (Origin - plan.point).Length() : previous.progressDistance;
 	}
-	plan.combatYield <- (planner.IsHolding(plan) || wasYielding) && planner.ShouldYieldHold(self, Origin, dangers);
-	planner.UpdatePass(self, Origin, plan.combatYield ? null : plan, dangers, CurTime);
+	local holding = planner.IsHolding(plan);
+	plan.combatYield <- (holding || wasYielding) && planner.ShouldYieldHold(self, Origin, dangers);
+	plan.holdPoint <- holding && !plan.combatYield ? planner.HoldPoint(self, Origin, dangers) : null;
+	plan.holdYield <- holding && !plan.holdPoint;
+	planner.UpdatePass(self, Origin, plan.combatYield || plan.holdYield ? null : plan, plan.combatYield ? [] : dangers, CurTime);
 	plan.order <- CurrentOrder;
 	plan.goal <- goal;
 	plan.nextCheck <- CurTime + (!plan.combatYield && planner.IsHolding(plan) ? planner.VanillaHoldRetry : planner.RecheckTime);
@@ -2767,25 +2829,34 @@ enum AI_AIM_TYPE {
 	if (managed)
 	{
 		lastPlan = WitchMovePlan;
+		local wasYielding = lastPlan && (lastPlan.combatYield || lastPlan.holdYield || lastPlan.kind == "yield");
 		plan = BotPlanWitchMove(realDest);
-		if (plan.combatYield || plan.kind == "yield")
+		if (plan.combatYield || plan.holdYield || plan.kind == "yield")
 		{
 			if (MovePosReal)
-				BotReset();
-			MovePos = dest; // Preserve the order, but don't compete with vanilla combat movement.
+			{
+				if (plan.holdYield && !plan.combatYield && CanReset)
+				{
+					Left4Utils.BotCmdReset(self); // Drop the invalid MOVE, not the walk pace near the Witch.
+					DelayedReset = false;
+				}
+				else
+					BotReset();
+			}
+			MovePos = dest; // Preserve the order while not issuing a forced MOVE.
 			MovePosReal = null;
 			NeedMove = 0;
 			return;
 		}
-		if ((lastPlan && (lastPlan.combatYield || lastPlan.kind == "yield")) || (plan != lastPlan && plan.retryInside))
+		if (wasYielding || (plan != lastPlan && plan.retryInside))
 			force = true;
 		if (plan.kind != "direct")
-			realDest = plan.point;
+			realDest = plan.holdPoint ? plan.holdPoint : plan.point;
 		changedPlan = lastPlan ?
-			(lastPlan.kind != plan.kind || (plan.kind == "detour" && (plan.point - lastPlan.point).Length() > 5)) :
-			plan.kind != "direct";
+			(lastPlan.kind != plan.kind || L4B.WitchAvoidance.IsHolding(lastPlan) != L4B.WitchAvoidance.IsHolding(plan) ||
+				(plan.kind == "detour" && (plan.point - lastPlan.point).Length() > 5)) : plan.kind != "direct";
 		// A MOVE to our feet replaces the previous approach without handing the order to vanilla AI.
-		refreshHold = plan.kind == "hold" && CurTime >= NextMoveTime;
+		refreshHold = L4B.WitchAvoidance.IsHolding(plan) && CurTime >= NextMoveTime;
 	}
 	else if ("WitchMovePlan" in this && WitchMovePlan)
 	{
@@ -2793,8 +2864,8 @@ enum AI_AIM_TYPE {
 		WitchMovePlan = null;
 	}
 
-	local detouring = plan && plan.kind == "detour";
-	if (detouring && !force && NeedMove <= 0 && MovePosReal && (realDest - MovePosReal).Length() <= 5)
+	local detouring = plan && plan.kind == "detour" && !L4B.WitchAvoidance.IsHolding(plan);
+	if (detouring && !force && !changedPlan && NeedMove <= 0 && MovePosReal && (realDest - MovePosReal).Length() <= 5)
 	{
 		MovePos = dest; // A moving order target doesn't invalidate the current waypoint command.
 		return;

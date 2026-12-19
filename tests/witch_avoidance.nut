@@ -75,7 +75,7 @@ class HallArea extends Area {
 class RectArea extends Area {
 	left = 0; right = 0; bottom = 0; top = 0;
 	constructor(areaId, x1, x2, y1, y2) { id = areaId; left = x1; right = x2; bottom = y1; top = y2; }
-	function GetCenter() { return Vector((left + right) * 0.5, (bottom + top) * 0.5, 0); }
+	function GetCenter() { return Vector((left + right) * 0.5, (bottom + top) * 0.5, z); }
 	function GetSizeX() { return right - left; }
 	function GetSizeY() { return top - bottom; }
 	function Distance(pos)
@@ -86,9 +86,33 @@ class RectArea extends Area {
 	}
 }
 ::cornerMap <- null;
+::groundGap <- null;
+::playerClipWall <- null;
 ::TraceLine <- function (trace)
 {
+	if (trace.start.x == trace.end.x && trace.start.y == trace.end.y && trace.start.z > trace.end.z)
+	{
+		local z = trace.start.z > 90 ? 110 : 0;
+		if (cornerMap)
+		{
+			z = null;
+			foreach (area in cornerMap)
+				if (area.Distance(trace.start) < 0.01 && (z == null || area.z > z))
+					z = area.z;
+		}
+		if (groundGap && trace.start.x > groundGap[0] && trace.start.x < groundGap[1])
+			z = null;
+		trace.hit <- z != null && trace.start.z >= z && trace.end.z <= z;
+		trace.fraction <- trace.hit ? (trace.start.z - z) / (trace.start.z - trace.end.z) : 1.0;
+		return;
+	}
 	trace.hit <- hallway && (trace.start.y < wallMin || trace.start.y > wallMax || trace.end.y < wallMin || trace.end.y > wallMax);
+	if (playerClipWall != null && trace.mask == 33636363 &&
+		(trace.start.x - playerClipWall) * (trace.end.x - playerClipWall) < 0)
+	{
+		trace.hit = true;
+		return;
+	}
 	if (cornerMap)
 	{
 		local step = trace.end - trace.start;
@@ -158,6 +182,27 @@ assert(planner.Crosses(Vector(-200, 0, 150), Vector(200, 0, -150), danger), "slo
 assert(!planner.Crosses(Vector(20, 0, 0), right, danger, true), "outward escape is legal");
 assert(planner.Crosses(Vector(20, 0, 0), left, danger, true), "escape must not move deeper first");
 assert(planner.RouteConflict([Vector(20, 0, 0), right, left], [danger], true), "escaping doesn't permit re-entry");
+
+// The native builder can report connected nav areas without a survivor-walkable portal.
+local wallStart = Vector(-240, 0, 0), wallGoal = Vector(240, 0, 0);
+cornerMap = [RectArea(10, -300, -60, -90, 90), RectArea(11, -60, 60, -90, 90), RectArea(12, 60, 300, -90, 90)];
+cornerMap[1].z = 96;
+assert(planner.BuildRoute(wallStart, wallGoal, cornerMap[0], cornerMap[2]) == null,
+	"a level start and goal don't make an intermediate climb onto a tall wall walkable");
+assert(planner.Plan(wallStart, wallGoal, [danger]).kind == "hold", "don't force a Witch detour over the wall");
+cornerMap[1].z = 12;
+assert(planner.BuildRoute(wallStart, wallGoal, cornerMap[0], cornerMap[2]) != null, "permit ordinary walk-height steps");
+cornerMap = [RectArea(10, -300, -60, -90, 90), RectArea(11, 60, 300, -90, 90)];
+assert(planner.BuildRoute(wallStart, wallGoal, cornerMap[0], cornerMap[1]) == null, "don't bridge missing floor with an area-center shortcut");
+cornerMap = null;
+local span = [Vector(-90, 0, 0), Vector(90, 0, 0)];
+assert(planner.WalkableLeg(null, span[0], span[1], floor, floor, []), "a supported flat leg remains walkable");
+groundGap = [-35, 35];
+assert(!planner.WalkableLeg(null, span[0], span[1], floor, floor, []), "body clearance alone can't validate a leg over unsupported ground");
+groundGap = null;
+playerClipWall = 0;
+assert(!planner.WalkableLeg(null, span[0], span[1], floor, floor, []), "player clip blocks a forced walking leg");
+playerClipWall = null;
 
 local p = planner.Plan(left, right, [danger]);
 assert(p.kind == "detour", "open floor has a detour");
@@ -329,7 +374,7 @@ local firstDangers = planner.Observe(first, first.pos, 0.0, {}, null);
 local firstPass = planner.PlanVanilla(first.pos, travel, firstDangers, state);
 assert(firstPass.kind == "detour" && !firstDangers[0].closed);
 planner.UpdatePass(first, first.pos, firstPass, firstDangers, 0.0);
-assert(planner.GetPass(first, 9) && !(first in walkButtons), "reservation outside the cylinder does not force walk");
+assert(planner.GetPass(first, 9) && first in walkButtons, "a forced leg aimed through the cylinder starts walking before entry");
 witchRage = 0.24;
 local secondDangers = planner.Observe(second, second.pos, 0.1, {}, null);
 local secondPlan = planner.PlanVanilla(second.pos, travel, secondDangers, state);
@@ -729,4 +774,140 @@ local beforeDetour = commands.len();
 scope.BotThink_WitchVanilla();
 assert(!scope.WitchVanilla.kind && commands.len() == beforeDetour,
 	"check for a closer, reachable same-side human before sending the first detour waypoint");
+
+// Move the bot off an old hold point that it can't get back to. Opening the
+// lane before the periodic retry should still start a route from where it is.
+hallway = true;
+wallMin = -72;
+wallMax = 110;
+witchRage = 0.25;
+Left4Bots.GetOtherAliveHumanSurvivors = @(userid) [beyondWitch];
+scope.self.GetVelocity = @() travel;
+scope.Origin = entry;
+scope.CurTime += 1;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "hold" && scope.WitchVanilla.blockerClosed, "closed corridor starts a hold");
+local originalHold = scope.WitchVanilla.point;
+local regularRetry = scope.WitchVanilla.retryAt;
+playerClipWall = -430;
+scope.Origin = Vector(-415, 0, 0);
+scope.CurTime += 0.18;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "hold" && (scope.WitchVanilla.point - scope.Origin).Length() < 1 && scope.Origin != originalHold,
+	"don't force the bot back to an unreachable hold point");
+// The bot can also be nudged again between the last hold and the lane reopening.
+scope.Origin = Vector(-406, 0, 0);
+witchRage = 0.24;
+scope.CurTime += 0.18;
+local beforeOpening = commands.len();
+scope.BotThink_WitchVanilla();
+assert(scope.CurTime < regularRetry && scope.WitchVanilla.kind == "detour" &&
+	commands.len() == beforeOpening + 1 && commands.top().x > scope.Origin.x,
+	"retry immediately from the bot's current position when the lane opens, without going back to the marker");
+
+// Scripted travel also retries from its current position, independent of the marker.
+playerClipWall = null;
+scope.MoveType = moveType.Order;
+scope.CurrentOrder = { OrderType = "goto", DestPos = beyond, DestEnt = null };
+witchRage = 0.25;
+scope.Origin = entry;
+scope.CurTime += 1;
+scope.BotMoveTo(beyond, true);
+assert(scope.WitchMovePlan.kind == "hold", "scripted corridor starts a hold");
+playerClipWall = -430;
+scope.Origin = Vector(-415, 0, 0);
+witchRage = 0.24;
+scope.CurTime += 0.7;
+scope.BotMoveTo(beyond);
+assert(scope.WitchMovePlan.kind == "detour" && scope.MovePosReal.x > scope.Origin.x,
+	"resume the scripted crossing even if the old hold point could never be reached");
+
+// If a hold loses its footing, reset once rather than sending an invalid MOVE.
+playerClipWall = null;
+scope.WitchMovePlan = null;
+witchRage = 0.25;
+scope.Origin = entry;
+scope.CurTime += 1;
+scope.BotMoveTo(beyond, true);
+assert(planner.IsHolding(scope.WitchMovePlan) && scope.MovePosReal, "scripted bot starts with a valid stationary MOVE");
+groundGap = [-470, -410];
+scope.CurTime += 0.05;
+local beforeBadOrderHold = commands.len();
+scope.BotMoveTo(beyond);
+assert(scope.WitchMovePlan.holdYield && scope.MovePos == beyond && !scope.MovePosReal &&
+	commands.len() == beforeBadOrderHold + 1 && commands.top() == "reset", "invalidate a cached scripted hold without dropping the order");
+scope.CurTime += 0.05;
+scope.BotMoveTo(beyond, true);
+assert(commands.len() == beforeBadOrderHold + 1, "don't resend an unsupported scripted hold, even on a forced refresh");
+groundGap = null;
+witchRage = 0.24;
+scope.CurTime += 0.7;
+scope.BotMoveTo(beyond);
+assert(scope.WitchMovePlan.kind == "detour" && scope.MovePosReal, "try the crossing after a scripted hold yields");
+
+scope.BotReset();
+scope.MoveType = moveType.None;
+witchRage = 0.25;
+scope.CurTime += 1;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "hold" && !scope.WitchVanilla.holdYield, "vanilla bot starts with a valid stationary MOVE");
+groundGap = [-470, -410];
+scope.CurTime += 0.125; // The MOVE refresh is due before the next full route check.
+local beforeBadVanillaHold = commands.len();
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "hold" && scope.WitchVanilla.holdYield && !(scope.self in walkButtons) &&
+	commands.len() == beforeBadVanillaHold + 1 && commands.top() == "reset", "recheck footing before refreshing a stationary MOVE");
+scope.CurTime += 0.2;
+scope.BotThink_WitchVanilla();
+assert(commands.len() == beforeBadVanillaHold + 1, "keep checking the lane without resending invalid MOVEs or RESETs");
+groundGap = null;
+witchRage = 0.24;
+scope.CurTime += 0.2;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "detour" && commands.len() == beforeBadVanillaHold + 2,
+	"the vanilla planner still retries a crossing after giving up an invalid hold");
+
+// A bot that slips into a closed cylinder must not be released back into it
+// simply because it reached the end of its emergency exit route.
+scope.BotReset();
+witchRage = 0.25;
+Left4Bots.GetOtherAliveHumanSurvivors = @(userid) [across];
+scope.self.GetVelocity = @() inward;
+scope.Origin = Vector(310, 0, 0);
+scope.CurTime += 1;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "detour" && scope.WitchVanilla.exitOnly && scope.self in walkButtons,
+	"an unreserved bot already inside leaves at walking pace");
+scope.Origin = scope.WitchVanilla.route.top();
+scope.CurTime += 0.2;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "hold" && scope.WitchVanilla.point.x >= large.radius + planner.HoldMargin &&
+	commands.top() != "reset", "hold outside after escaping when the follow route still leads through the closed cylinder");
+
+scope.Origin = Vector(325, 0, 0);
+scope.CurTime += 0.2;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "hold" && scope.WitchVanilla.point.x >= large.radius + planner.HoldMargin,
+	"a reachable hold leaves a buffer instead of pinning the bot right on the boundary");
+groundGap = [316, 335];
+scope.CurTime += 0.2;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.holdYield && commands.top() == "reset" && scope.self in walkButtons,
+	"even with no grounded point for a MOVE, the bot does not run into the ring");
+groundGap = null;
+scope.CurTime += 0.2;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "hold" && !scope.WitchVanilla.holdYield && commands.top() != "reset",
+	"resume holding as soon as a safe outside point is available");
+
+scope.BotReset();
+Left4Bots.GetOtherAliveHumanSurvivors = @(userid) [sameSide];
+scope.self.GetVelocity = @() travel;
+scope.CurTime += 0.2;
+scope.BotThink_WitchVanilla();
+assert(!scope.WitchVanilla.kind && scope.self in walkButtons,
+	"a bot following vanilla near the boundary walks without an unnecessary forced waypoint");
+Left4Bots.Witches.clear();
+scope.BotThink_WitchVanilla();
+assert(!(scope.self in walkButtons), "walking is released when the last Witch disappears even without an active override");
 print("Witch avoidance tests passed\n");

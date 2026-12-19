@@ -15,7 +15,12 @@
 	BypassArrival = 28.0,
 	BypassMinLeg = 14.0,
 	BypassBodyClearance = 48.0,
-	BypassTraceMask = 33570827, // TRACE_MASK_SOLID; includes solid props as well as brush walls.
+	BypassTraceMask = 33636363, // TRACE_MASK_PLAYER_SOLID, including player clip and solid props.
+	WalkStep = 18.0, // Avoid deliberate jumps, climbs, and drops in a Witch detour.
+	GroundStride = 40.0,
+	HoldSnap = 8.0,
+	HoldMargin = 20.0,
+	WalkMargin = 64.0,
 	PassTTL = 1.0,
 	Passes = {}, // Witch id -> single crossing lease.
 	WalkOwners = {}
@@ -93,24 +98,32 @@
 	if (hiX - loX < -8 || hiY - loY < -8)
 		return [];
 	local center = Vector((loX + hiX) * 0.5, (loY + hiY) * 0.5, ca.z);
-	if (abs(a.GetZ(center) - b.GetZ(center)) > 48)
-		return [];
 	local span = hiX - loX > hiY - loY ? Vector(Left4Utils.Max(0, (hiX - loX) * 0.5 - 16), 0, 0) :
 		Vector(0, Left4Utils.Max(0, (hiY - loY) * 0.5 - 16), 0);
 	local points = [];
 	foreach (t in [0, -0.8, 0.8])
 	{
 		local point = center + span * t;
-		points.append(Vector(point.x, point.y, (a.GetZ(point) + b.GetZ(point)) * 0.5));
+		local az = PointOnArea(point, a).z, bz = PointOnArea(point, b).z;
+		if (abs(az - bz) <= WalkStep)
+			points.append(Vector(point.x, point.y, (az + bz) * 0.5));
 		if (span.Length() < 8)
 			break;
 	}
 	return points;
 }
 
+::Left4Bots.WitchAvoidance.OnNavFloor <- function (point, area)
+{
+	if (!area || area.IsBlocked(TEAM_SURVIVORS, false))
+		return false;
+	local delta = point - PointOnArea(point, area);
+	return abs(delta.z) <= WalkStep && delta.x * delta.x + delta.y * delta.y <= 32 * 32;
+}
+
 ::Left4Bots.WitchAvoidance.BuildRoute <- function (from, to, startArea, endArea, maxLength = 0, portalSamples = null)
 {
-	if (!startArea || !endArea)
+	if (!OnNavFloor(from, startArea) || !OnNavFloor(to, endArea))
 		return null;
 	if (startArea.GetID() == endArea.GetID())
 		return [from, to];
@@ -119,18 +132,20 @@
 	if (!Left4Utils.GetNavAreasFromBuildPath(startArea, endArea, to, maxLength, TEAM_SURVIVORS, false, reverseAreas))
 		return null;
 
+	if (reverseAreas.len() < 2 || reverseAreas.top().GetID() != startArea.GetID() || reverseAreas[0].GetID() != endArea.GetID())
+		return null;
 	local route = [from];
 	for (local i = reverseAreas.len() - 1; i > 0; i--)
 	{
-		local portal = PortalPoints(reverseAreas[i], reverseAreas[i - 1]);
-		if (portal.len())
-		{
-			route.append(portal[0]);
-			if (portalSamples != null)
-				portalSamples.extend(portal);
-		}
-		else if (i > 1)
-			route.append(reverseAreas[i - 1].GetCenter());
+		local next = reverseAreas[i - 1];
+		local portal = PortalPoints(reverseAreas[i], next);
+		// The engine can build paths through infected links or between stacked
+		// areas. A missing walkable portal is not a leg to the next area center.
+		if (!portal.len() || next.IsBlocked(TEAM_SURVIVORS, false))
+			return null;
+		route.append(portal[0]);
+		if (portalSamples != null)
+			portalSamples.extend(portal);
 	}
 	route.append(to);
 	return route;
@@ -295,6 +310,71 @@
 	return plan && (plan.kind == "hold" || ("blocked" in plan && plan.blocked));
 }
 
+::Left4Bots.WitchAvoidance.CurrentBlocker <- function (blocker, dangers)
+{
+	if (blocker)
+		foreach (danger in dangers)
+			if (danger == blocker || ("ent" in danger && "ent" in blocker && danger.ent == blocker.ent))
+				return danger;
+	return null;
+}
+
+::Left4Bots.WitchAvoidance.BoundaryDistance <- function (origin, danger)
+{
+	local delta = origin - danger.pos;
+	return abs(delta.z) > HalfHeight ? null : sqrt(delta.x * delta.x + delta.y * delta.y) - danger.radius;
+}
+
+// Prefer a little room outside the ring so vanilla's next step can't put the
+// bot right back inside. Every candidate still needs a checked walking leg.
+::Left4Bots.WitchAvoidance.HoldPoint <- function (bot, origin, dangers, ignored = null)
+{
+	if (dangers == null)
+		dangers = LocalLiveCylinders(origin, ignored);
+	local area = NavMesh.GetNearestNavArea(origin, 40, true, false);
+	if (!OnNavFloor(origin, area) || InsideCylinder(origin, dangers))
+		return null;
+	local point = PointOnArea(origin, area);
+	local distance = (origin - point).Length();
+	local fallback = null;
+	if (distance <= HoldSnap && !InsideCylinder(point, dangers) &&
+		(distance < 1.0 ? HasGroundAlongLeg(bot, point, point, 0.0) : WalkableLeg(bot, origin, point, area, area, dangers)))
+		fallback = point;
+	local edge = null, clearance = HoldMargin;
+	foreach (danger in dangers)
+	{
+		local margin = BoundaryDistance(origin, danger);
+		if (margin != null && margin < clearance)
+		{
+			edge = danger;
+			clearance = margin;
+		}
+	}
+	if (!edge && fallback)
+		return fallback;
+	local radial = edge ? origin - edge.pos : Vector(1, 0, 0);
+	local angle = atan2(radial.y, radial.x);
+	foreach (turn in [0, -1, 1, -2, 2, -3, 3, 4])
+	{
+		local a = angle + turn * 0.78539816339;
+		local sample = origin + Vector(cos(a), sin(a), 0) * 36;
+		local end = NavMesh.GetNearestNavArea(sample, HoldSnap, true, false);
+		if (!end)
+			continue;
+		local anchor = PointOnArea(sample, end);
+		local roomy = true;
+		foreach (danger in dangers)
+		{
+			local margin = BoundaryDistance(anchor, danger);
+			if (margin != null && margin < HoldMargin)
+				roomy = false;
+		}
+		if (roomy && WalkableLeg(bot, origin, anchor, area, end, dangers))
+			return anchor;
+	}
+	return fallback;
+}
+
 // A hold outside the cylinder shouldn't pin a bot in place while other infected attack.
 // Check every nearby cylinder before yielding so a pass inside one isn't interrupted.
 ::Left4Bots.WitchAvoidance.ShouldYieldHold <- function (bot, origin, dangers)
@@ -339,24 +419,30 @@
 	foreach (id, pass in Passes)
 		if (pass.bot == bot && !(id in needed))
 			delete Passes[id];
-	local walkEnabled = ::Left4Bots.Settings.witch_avoidance_walk != 0;
-	local holding = IsHolding(plan);
-	local moving = plan && plan.kind == "detour" && !holding;
-	local insidePass = false, noticed = false;
 	foreach (id, danger in needed)
-	{
-		if (id in Passes && !GetPass(bot, id))
-			continue;
-		Passes[id] <- { witch = danger.ent, bot = bot, until = now + PassTTL, radius = danger.radius };
-		if (walkEnabled && moving && Contains(origin, danger))
+		if (!(id in Passes) || GetPass(bot, id))
+			Passes[id] <- { witch = danger.ent, bot = bot, until = now + PassTTL, radius = danger.radius };
+	ApplyWalkPace(bot, origin, plan, dangers, now);
+}
+
+::Left4Bots.WitchAvoidance.ApplyWalkPace <- function (bot, origin, plan, dangers, now)
+{
+	local nearEntry = false, targetedInside = false;
+	local holding = IsHolding(plan);
+	local moving = plan && (plan.kind == "detour" || plan.kind == "escape") && !holding;
+	local enabled = ::Left4Bots.Settings.witch_avoidance_walk != 0;
+	if (enabled)
+		foreach (danger in dangers)
 		{
-			insidePass = true;
-			// Use the exposed look-at entity as the attention signal, not the
-			// Witch's total rage (which another survivor may be causing).
-			noticed = noticed || NetProps.GetPropEntity(danger.ent, "m_clientLookatTarget") == bot;
+			local margin = BoundaryDistance(origin, danger);
+			// Slow down before crossing the ring, even on a brief handoff to
+			// vanilla while a forced hold isn't safe to issue.
+			nearEntry = nearEntry || (margin != null && margin <= WalkMargin) ||
+				(moving && Crosses(origin, plan.point, danger));
+			targetedInside = targetedInside || (margin != null && margin <= 0 && "ent" in danger &&
+				NetProps.GetPropEntity(danger.ent, "m_clientLookatTarget") == bot);
 		}
-	}
-	SetCrossingWalk(bot, walkEnabled && (holding || (insidePass && !noticed)), now);
+	SetCrossingWalk(bot, enabled && (holding || (nearEntry && !targetedInside)), now);
 }
 
 ::Left4Bots.WitchAvoidance.Observe <- function (bot, origin, now, seen, ignored, tracked = null)
@@ -454,14 +540,25 @@
 }
 
 // A cached outside hold can go stale between route checks as either actor moves.
-::Left4Bots.WitchAvoidance.InsideLiveCylinder <- function (origin, ignored = null)
+::Left4Bots.WitchAvoidance.LocalLiveCylinders <- function (origin, ignored = null)
 {
 	local radius = ::Left4Bots.Settings.witch_avoidance_radius + HullPadding;
+	local dangers = [];
 	foreach (witch in ::Left4Bots.Witches)
-		if (witch != ignored && witch.IsValid() && !IsStartled(witch) && Contains(origin, { pos = witch.GetOrigin(), radius = radius }) &&
-			NetProps.GetPropInt(witch, "m_lifeState") == 0 && !NetProps.GetPropInt(witch, "m_bIsBurning"))
-			return true;
-	return false;
+	{
+		if (witch == ignored || !witch.IsValid() || NetProps.GetPropInt(witch, "m_lifeState") != 0)
+			continue;
+		local danger = { ent = witch, pos = witch.GetOrigin(), radius = radius };
+		local margin = BoundaryDistance(origin, danger);
+		if (margin != null && margin <= ProximityMargin && !IsStartled(witch))
+			dangers.append(danger);
+	}
+	return dangers;
+}
+
+::Left4Bots.WitchAvoidance.InsideLiveCylinder <- function (origin, ignored = null)
+{
+	return InsideCylinder(origin, LocalLiveCylinders(origin, ignored)) != null;
 }
 
 ::Left4Bots.WitchAvoidance.InsideCylinder <- function (origin, dangers)
@@ -494,7 +591,8 @@
 			(!InsideCylinder(point, dangers) || next + 1 < route.len()))
 		{
 			keep = { kind = "detour", point = point, heading = previous.heading, blocker = blocker, route = route,
-				next = next, bypassGoal = previous.bypassGoal, tail = previous.tail, blocked = false };
+				next = next, bypassGoal = previous.bypassGoal, tail = previous.tail, blocked = false,
+				exitOnly = "exitOnly" in previous && previous.exitOnly };
 			if (!stalled)
 				return keep;
 		}
@@ -528,7 +626,8 @@
 				continue;
 			local remaining = route.slice(j);
 			escape = { kind = "detour", point = route[j], heading = route[j] - origin, blocker = blocker,
-				route = remaining, next = 0, bypassGoal = exit, tail = [exit], blocked = false };
+				route = remaining, next = 0, bypassGoal = previous && "bypassGoal" in previous ? previous.bypassGoal : null,
+				tail = [exit], blocked = false, exitOnly = true };
 			best = length;
 			break;
 		}
@@ -542,6 +641,23 @@
 	foreach (danger in dangers)
 		cores.append({ pos = danger.pos, radius = "closed" in danger && danger.closed ? danger.radius : Left4Utils.Min(danger.radius, BypassBodyClearance) });
 	return cores;
+}
+
+// Nav overlap alone can hide a gap or a prop under the torso traces. Probe
+// the floor along a forced walking leg without accepting a climb or a drop.
+::Left4Bots.WitchAvoidance.HasGroundAlongLeg <- function (bot, from, to, length)
+{
+	local steps = Left4Utils.Max(1, ceil(length / GroundStride).tointeger());
+	local offset = Vector(0, 0, WalkStep);
+	for (local i = 0; i <= steps; i++)
+	{
+		local point = from + (to - from) * (i.tofloat() / steps);
+		local trace = { start = point + offset, end = point - offset, ignore = bot, mask = BypassTraceMask };
+		TraceLine(trace);
+		if (!trace.hit || trace.fraction <= 0.01)
+			return false;
+	}
+	return true;
 }
 
 // For a calm, unreserved Witch the hard boundary is only her immediate body clearance.
@@ -564,7 +680,8 @@
 			return false;
 	}
 	local nav = BuildRoute(from, to, fromArea, toArea, (to - from).Length() * 1.5 + 32);
-	if (!nav || RouteConflict(nav, cores, true) || RouteLength(nav) > (to - from).Length() * 1.5 + 32)
+	if (!nav || RouteConflict(nav, cores, true) || RouteLength(nav) > (to - from).Length() * 1.5 + 32 ||
+		!HasGroundAlongLeg(bot, from, to, length))
 		return false;
 	if (checked != null)
 		checked.route <- nav;
@@ -677,12 +794,14 @@
 		goal = center + direction * (blocker.radius + 64);
 	local goalArea = NavMesh.GetNearestNavArea(goal, 120, true, false);
 	local portalSamples = [];
-	local guide = BuildRoute(origin, goal, startArea, goalArea, 0, portalSamples);
-	if (!guide)
+	if (!OnNavFloor(goal, goalArea))
 		return null;
-	local corridor = RejoinCorridor(guide, blocker, cores);
+	local guide = BuildRoute(origin, goal, startArea, goalArea, 0, portalSamples);
+	local corridor = guide ? RejoinCorridor(guide, blocker, cores) : null;
+	// A bad native shortcut is not proof that all local walking exits are bad.
+	// Try the sampled floor around the Witch, but still require a valid tail.
 	if (!corridor)
-		corridor = { points = guide, tail = [guide.top()] };
+		corridor = { points = guide ? guide : [], tail = [goal] };
 	local rejoin = corridor.tail[0];
 	local onward = Vector(rejoin.x - center.x, rejoin.y - center.y, 0);
 	local farSide = onward.Length() > 1 ? onward * (1.0 / onward.Length()) : direction;
@@ -972,14 +1091,11 @@
 {
 	if (!intent || !blocker || InsideCylinder(origin, dangers))
 		return false;
-	foreach (danger in dangers)
-	{
-		if (danger != blocker && (!("ent" in danger) || !("ent" in blocker) || danger.ent != blocker.ent))
-			continue;
-		local from = origin - danger.pos, to = intent.route.top() - danger.pos;
-		return from.x * to.x + from.y * to.y > 0 && !RouteConflict(intent.route, dangers);
-	}
-	return false;
+	local danger = CurrentBlocker(blocker, dangers);
+	if (!danger)
+		return false;
+	local from = origin - danger.pos, to = intent.route.top() - danger.pos;
+	return from.x * to.x + from.y * to.y > 0 && !RouteConflict(intent.route, dangers);
 }
 
 ::Left4Bots.WitchAvoidance.DrawFollowTarget <- function (target)
@@ -995,9 +1111,28 @@
 		return null;
 
 	local inside = InsideCylinder(origin, dangers);
-	if (inside && (("committedInside" in inside && inside.committedInside) ||
+	if (inside && (("closed" in inside && inside.closed) || ("committedInside" in inside && inside.committedInside) ||
 		(previous.kind == "detour" && "route" in previous && previous.route)))
 		return PlanInside(bot, origin, dangers, previous, stalled);
+
+	local exiting = !inside && previous.kind == "detour" && "exitOnly" in previous && previous.exitOnly;
+	if (exiting && (stalled || (previous.next + 1 >= previous.route.len() && (origin - previous.point).Length() <= BypassArrival)))
+	{
+		local danger = CurrentBlocker(previous.blocker, dangers);
+		if (intent && !RouteConflict(intent.route, dangers))
+			return null;
+		if (danger && "closed" in danger && danger.closed)
+		{
+			// The exit's tail only proves we got out. It doesn't prove vanilla's
+			// real destination is reachable without turning around and re-entering.
+			local goal = intent ? intent.route.top() : previous.bypassGoal;
+			local toward = (goal ? goal : danger.pos) - origin;
+			local heading = Vector(toward.x, toward.y, 0);
+			if (heading.Length() > 1)
+				heading = heading * (240.0 / heading.Length());
+			return { kind = "hold", point = origin, heading = heading, blocker = danger, bypassGoal = goal };
+		}
+	}
 
 	// Keep the incoming direction while our MOVE owns the bot; velocity then describes the detour.
 	local heading = previous.kind ? previous.heading : Vector(velocity.x, velocity.y, 0);
@@ -1063,10 +1198,7 @@
 	}
 	if (previous.kind && !replaceBypass && "blocker" in previous)
 	{
-		local tracked = null;
-		foreach (danger in dangers)
-			if (danger == previous.blocker || ("ent" in danger && "ent" in previous.blocker && danger.ent == previous.blocker.ent))
-				tracked = danger;
+		local tracked = CurrentBlocker(previous.blocker, dangers);
 		if (tracked)
 		{
 			local bypass = previous.kind == "detour" && "route" in previous ? previous.route : null;
@@ -1098,13 +1230,13 @@
 					// The graph already validated this leg. Don't rebuild it every think when
 					// the Witch shifts or another survivor briefly obstructs a trace.
 					local safe = !tailBlocked && !RouteConflict([origin, bypass[next]], cores, true);
-					if (safe && next != previous.next)
+					if (safe && (next != previous.next || IsHolding(previous)))
 					{
 						// Validate a waypoint shortcut before rounding a wall-side corner early.
 						local area = NavMesh.GetNearestNavArea(origin, 100, true, false);
 						safe = WalkableLeg(bot, origin, bypass[next], area, NavMesh.GetNearestNavArea(bypass[next], 40, true, false), cores);
 					}
-					if (!safe && next != previous.next && (origin - bypass[previous.next]).Length() > 4 &&
+					if (!safe && !IsHolding(previous) && next != previous.next && (origin - bypass[previous.next]).Length() > 4 &&
 						!RouteConflict([origin, bypass[previous.next]], cores, true))
 					{
 						next = previous.next;
@@ -1112,7 +1244,8 @@
 					}
 					if (safe || !retry)
 						return { kind = "detour", point = safe ? bypass[next] : origin, heading = heading, blocker = tracked,
-							route = bypass, next = safe ? next : previous.next, bypassGoal = goal, tail = tail, blocked = !safe };
+							route = bypass, next = safe ? next : previous.next, bypassGoal = goal, tail = tail, blocked = !safe,
+							exitOnly = exiting };
 				}
 				blocker = tracked;
 			}
