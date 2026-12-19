@@ -747,7 +747,7 @@
 	// [1/0] The bots will use the old wait behavior from Left4BotsV1 (1) or the new behavior (0)
 	wait_use_v1_behavior = 0
 
-	// Enable the Witch avoidance planner for vanilla following and scripted travel.
+	// (Experimental) Enable the Witch avoidance planner for vanilla following and scripted travel.
 	witch_avoidance_enabled = false
 
 	// Horizontal Witch avoidance radius for vanilla and scripted movement, plus bot hull clearance.
