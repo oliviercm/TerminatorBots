@@ -752,16 +752,16 @@
 
 	// Horizontal Witch avoidance radius for vanilla and scripted movement, plus bot hull clearance.
 	// 0 disables route avoidance; proximity-based order pauses can still occur.
-	witch_avoidance_radius = 140
+	witch_avoidance_radius = 400
 
 	// At or above this rage fraction (0.0 to 1.0), close the whole cylinder to entry.
-	witch_avoidance_rage_limit = 0.25
+	witch_avoidance_rage_limit = 0.1
 
 	// [1/0] Walk while approaching, holding, or crossing. Run if the Witch looks at the bot already inside.
 	witch_avoidance_walk = 1
 
 	// Seconds to draw Witch safety rings and forced movement (0 disables the overlay).
-	witch_avoidance_debug_duration = 0.0
+	witch_avoidance_debug_duration = 0
 
 	// [1/0] Automatically order a shotgun bot to crown a Witch when a legacy proximity pause fires.
 	// The travel planner detours or waits instead of starting a proximity pause.
