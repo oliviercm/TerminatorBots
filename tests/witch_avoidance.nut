@@ -35,6 +35,8 @@ class Vector {
 ::walkButtons <- {};
 ::lines <- [];
 ::markers <- [];
+::debugLabels <- [];
+::DebugDrawText <- @(pos, text, viewCheck, duration) debugLabels.append(text);
 ::DebugDrawLine_vCol <- @(a, b, color, depth, duration) lines.append({ a = a, b = b, color = color, duration = duration });
 ::DebugDrawCircle <- @(pos, color, alpha, radius, depth, duration) markers.append({ pos = pos, color = color, radius = radius });
 ::Left4Utils <- {
@@ -189,6 +191,8 @@ cornerMap = [RectArea(10, -300, -60, -90, 90), RectArea(11, -60, 60, -90, 90), R
 cornerMap[1].z = 96;
 assert(planner.BuildRoute(wallStart, wallGoal, cornerMap[0], cornerMap[2]) == null,
 	"a level start and goal don't make an intermediate climb onto a tall wall walkable");
+assert(planner.BuildFollowWalk(wallStart, wallGoal, cornerMap[0], cornerMap[2], [danger]) == null,
+	"a partial corridor ending next to the Witch isn't a safe continuation");
 assert(planner.Plan(wallStart, wallGoal, [danger]).kind == "hold", "don't force a Witch detour over the wall");
 cornerMap[1].z = 12;
 assert(planner.BuildRoute(wallStart, wallGoal, cornerMap[0], cornerMap[2]) != null, "permit ordinary walk-height steps");
@@ -910,4 +914,110 @@ assert(!scope.WitchVanilla.kind && scope.self in walkButtons,
 Left4Bots.Witches.clear();
 scope.BotThink_WitchVanilla();
 assert(!(scope.self in walkButtons), "walking is released when the last Witch disappears even without an active override");
+
+// The native nav route crosses level ground around the Witch, then climbs a
+// ledge far downstream. Witch avoidance must not require a walking solution
+// to the ledge before either starting or releasing the local bypass.
+hallway = false;
+cornerMap = [RectArea(10, -600, 80, -72, 110), RectArea(11, 80, 740, -72, 110), RectArea(12, 740, 950, -72, 110)];
+cornerMap[2].z = 96;
+local ledgeGoal = Vector(880, 0, 96);
+local climber = Human(ledgeGoal);
+Left4Bots.Witches[1] <- Witch(large.pos);
+Left4Bots.GetOtherAliveHumanSurvivors = @(userid) [climber];
+assert(!planner.BuildRoute(entry, ledgeGoal, cornerMap[0], cornerMap[2]), "the full all-walking route fails at the later ledge");
+local localGuide = planner.BuildFollowWalk(entry, ledgeGoal, cornerMap[0], cornerMap[2], [large]);
+assert(localGuide && localGuide.partial && localGuide.route.top().x > large.radius && localGuide.route.top().x < 740,
+	"the local guide stops on level ground past the Witch, before the ledge");
+scope.Origin = entry;
+scope.self.GetVelocity = @() travel;
+scope.CurTime += 1;
+Left4Bots.Settings.witch_avoidance_debug_duration = 0.6;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "hold" && debugLabels.top() == "WAIT: lane closed", "the debug hold explains that the narrow lane is closed");
+Left4Bots.Settings.witch_avoidance_debug_duration = 0.0;
+witchRage = 0.24;
+scope.CurTime += 0.2;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "detour" && !planner.Contains(scope.WitchVanilla.route.top(), large),
+	"the waiting bot can cross when the lane opens without solving the distant ledge");
+local ledgeDangers = planner.Observe(scope.self, entry, scope.CurTime, {}, null);
+local localOrder = planner.Plan(entry, ledgeGoal, ledgeDangers, false, null, scope.self);
+assert(localOrder.kind == "detour" && localOrder.tail.top().x < 740, "scripted bypass also hands off before the non-walking link");
+
+scope.BotReset();
+witchRage = 0.25;
+climber.pos = left;
+scope.Origin = past;
+scope.self.GetVelocity = @() inward;
+scope.CurTime += 1;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "hold", "bot on the far side was holding for a player across the Witch");
+climber.pos = ledgeGoal;
+scope.CurTime += 0.4;
+scope.BotThink_WitchVanilla();
+assert(!scope.WitchVanilla.kind && commands.top() == "reset",
+	"release the old hold when the human is now reachable on a clear local corridor, despite the distant ledge");
+
+// Open lane, but no body-clear bypass in the very narrow hall. Give native
+// navigation a bounded chance without ever issuing a guessed position MOVE.
+cornerMap = null;
+hallway = true;
+wallMin = -38;
+wallMax = 38;
+witchRage = 0.0;
+Left4Bots.GetOtherAliveHumanSurvivors = @(userid) [beyondWitch];
+scope.Origin = entry;
+scope.self.GetVelocity = @() Vector(0, 0, 0);
+scope.CurTime += 1;
+Left4Bots.Settings.witch_avoidance_debug_duration = 0.6;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "hold" && debugLabels.top() == "WAIT: no checked bypass", "fixture has an open but unsolved lane");
+scope.CurTime += planner.NoRouteWait + 0.1;
+local beforeProbe = commands.len();
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "probe" && scope.self in walkButtons && commands.len() == beforeProbe + 1 &&
+	commands.top() == "reset" && debugLabels.top() == "FOLLOW: native route check", "release the hold once and let native movement try at walk pace");
+assert(planner.Observe(second, second.pos, scope.CurTime, {}, null)[0].closed, "the probe reserves the lane so no other bot can enter");
+{
+	local probeDangers = planner.Observe(scope.self, entry, scope.CurTime, {}, null);
+	assert(!planner.ContinueFollowProbe(scope.self, entry, Vector(0, 0, 0), scope.WitchVanilla, probeDangers,
+		scope.CurTime + planner.ProbeApproachTime + 0.1), "a native probe that never enters expires instead of keeping the lane");
+}
+Left4Bots.Settings.witch_avoidance_debug_duration = 0.0;
+scope.Origin = Vector(-308, 0, 0);
+scope.self.GetVelocity = @() travel;
+witchRage = 0.25;
+scope.CurTime += 0.2;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "probe" && scope.WitchVanilla.probe.entered && commands.len() == beforeProbe + 1,
+	"a bot already inside can keep walking when the lane closes to new entry");
+scope.Origin = Vector(-95, 0, 0);
+scope.CurTime += 0.2;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "detour" && scope.WitchVanilla.exitOnly && commands.top().x < scope.Origin.x,
+	"abort the native probe and use a checked exit if movement is aimed too close to the Witch");
+
+scope.BotReset();
+witchRage = 0.0;
+scope.MoveType = moveType.Order;
+scope.CurrentOrder = { OrderType = "goto", DestPos = beyond, DestEnt = null };
+scope.WitchMovePlan = null;
+scope.Origin = entry;
+scope.self.GetVelocity = @() Vector(0, 0, 0);
+scope.CurTime += 1;
+scope.BotMoveTo(beyond, true);
+assert(scope.WitchMovePlan.kind == "hold", "scripted fixture starts without a checked route");
+scope.CurTime += planner.NoRouteWait + 0.1;
+scope.BotMoveTo(beyond);
+assert(scope.WitchMovePlan.kind == "probe" && !scope.MovePosReal && scope.MovePos == beyond && commands.top() == "reset",
+	"scripted travel tries native movement without dropping the order or issuing an unchecked MOVE");
+witchRage = 0.25;
+scope.CurTime += 0.2;
+scope.BotMoveTo(beyond);
+assert(scope.WitchMovePlan.kind == "hold" && scope.MovePosReal && !planner.GetPass(scope.self, 1),
+	"close the probe before entry if rage reaches the cutoff");
+scope.CurTime += planner.NoRouteWait + 0.2;
+scope.BotMoveTo(beyond);
+assert(scope.WitchMovePlan.kind == "hold", "a closed lane never falls back to native crossing");
 print("Witch avoidance tests passed\n");

@@ -1176,10 +1176,12 @@ enum AI_AIM_TYPE {
 	{
 		local planner = L4B.WitchAvoidance;
 		local insidePass = WitchMovePlan.kind == "detour" && planner.HasInsidePass(self, Origin, CurTime);
-		if (L4B.Settings.witch_avoidance_radius > 0 && (insidePass || (CurrentOrder && planner.BlockerIsStartled(WitchMovePlan))))
+		if (L4B.Settings.witch_avoidance_radius > 0 && (insidePass ||
+			(CurrentOrder && (WitchMovePlan.kind == "probe" || planner.BlockerIsStartled(WitchMovePlan)))))
 		{
 			BotMoveTo(MovePos);
-			if (WitchMovePlan && WitchMovePlan.kind == "detour" && planner.HasInsidePass(self, Origin, CurTime))
+			if (WitchMovePlan && (WitchMovePlan.kind == "probe" ||
+				(WitchMovePlan.kind == "detour" && planner.HasInsidePass(self, Origin, CurTime))))
 			{
 				BotManualAttack();
 				return L4B.Settings.bot_think_interval;
@@ -2556,6 +2558,30 @@ enum AI_AIM_TYPE {
 				return; // Don't reacquire the hold each think while vanilla handles the threat.
 			state.combatYield = false;
 		}
+		local velocity = self.GetVelocity();
+		if (state.kind == "probe")
+		{
+			local probe = planner.ContinueFollowProbe(self, Origin, velocity, state, dangers, CurTime);
+			if (probe)
+			{
+				planner.UpdatePass(self, Origin, probe, dangers, CurTime);
+				planner.DrawFollowProbe(Origin);
+				return;
+			}
+			state.noRouteSince <- null;
+			if (!planner.InsideCylinder(Origin, dangers))
+			{
+				planner.UpdatePass(self, Origin, null, dangers, CurTime);
+				if (state.probe.entered || !planner.CurrentBlocker(state.blocker, dangers))
+				{
+					state.kind = null; // Cleared the cylinder (or the Witch became irrelevant).
+					return;
+				}
+				state.kind = "hold";
+				state.point = Origin;
+				state.retryAt <- CurTime;
+			}
+		}
 		local stalled = false, endedLeg = false;
 		local holding = planner.IsHolding(state);
 		local blocker = holding ? planner.CurrentBlocker(state.blocker, dangers) : null;
@@ -2575,7 +2601,6 @@ enum AI_AIM_TYPE {
 			endedLeg = !state.blocked && (distance <= planner.BypassArrival || stalled);
 			retry = laneOpened || stalled || (state.blocked && CurTime - state.blockedAt >= 0.4);
 		}
-		local velocity = self.GetVelocity();
 		local intent = null;
 		if (dangers.len())
 		{
@@ -2636,6 +2661,22 @@ enum AI_AIM_TYPE {
 			state.combatYield <- true;
 			return;
 		}
+		plan = planner.TryFollowProbe(self, Origin, velocity, plan, state, dangers, CurTime);
+		if (plan && plan.kind == "probe")
+		{
+			if (state.kind && !wasHoldYield)
+			{
+				Left4Utils.BotCmdReset(self);
+				DelayedReset = false;
+			}
+			planner.UpdatePass(self, Origin, plan, dangers, CurTime);
+			state.kind = "probe";
+			state.probe <- plan.probe;
+			state.blocker <- plan.blocker;
+			state.holdYield <- true; // Native movement owns this window, not a MOVE.
+			planner.DrawFollowProbe(Origin);
+			return;
+		}
 		local holdPoint = holdingNow ? planner.HoldPoint(self, Origin, dangers) : null;
 		local holdYield = holdingNow && !holdPoint;
 		planner.UpdatePass(self, Origin, holdYield ? null : plan, dangers, CurTime);
@@ -2689,6 +2730,7 @@ enum AI_AIM_TYPE {
 		if (retry && plan.kind == "hold")
 			state.retryAt <- CurTime + planner.VanillaHoldRetry;
 		state.kind = plan.kind;
+		state.noRouteSince <- "noRouteSince" in plan ? plan.noRouteSince : null;
 		state.heading = plan.heading;
 		state.blocker <- plan.blocker;
 		state.blockerClosed <- plan.blocker && "closed" in plan.blocker && plan.blocker.closed;
@@ -2770,7 +2812,12 @@ enum AI_AIM_TYPE {
 	local distance = committed ? (Origin - committed).Length() : 0;
 	local progressed = committed && distance < previous.progressDistance - 6;
 	local stalled = committed && !progressed && CurTime - previous.progressAt >= 1.4;
-	local plan = planner.Plan(Origin, goal, dangers, goalChanged, sameOrder && !wasYielding ? previous : null, self, stalled);
+	local plan = sameOrder && previous.kind == "probe" ? planner.ContinueFollowProbe(self, Origin, self.GetVelocity(), previous, dangers, CurTime) : null;
+	if (!plan)
+	{
+		plan = planner.Plan(Origin, goal, dangers, goalChanged, sameOrder && !wasYielding ? previous : null, self, stalled);
+		plan = planner.TryFollowProbe(self, Origin, self.GetVelocity(), plan, sameOrder ? previous : null, dangers, CurTime);
+	}
 	plan.retryInside <- stalled && plan.kind == "detour" && planner.InsideCylinder(Origin, dangers);
 	if (plan.kind == "detour")
 	{
@@ -2785,7 +2832,8 @@ enum AI_AIM_TYPE {
 	planner.UpdatePass(self, Origin, plan.combatYield || plan.holdYield ? null : plan, plan.combatYield ? [] : dangers, CurTime);
 	plan.order <- CurrentOrder;
 	plan.goal <- goal;
-	plan.nextCheck <- CurTime + (!plan.combatYield && planner.IsHolding(plan) ? planner.VanillaHoldRetry : planner.RecheckTime);
+	plan.nextCheck <- CurTime + (plan.kind == "probe" ? planner.VanillaRecheckTime :
+		(!plan.combatYield && planner.IsHolding(plan) ? planner.VanillaHoldRetry : planner.RecheckTime));
 	if (!sameOrder || previous.kind != plan.kind)
 		L4B.Logger.Debug("[AI]" + self.GetPlayerName() + " - Witch route: " + plan.kind);
 	WitchMovePlan = plan;
@@ -2829,13 +2877,13 @@ enum AI_AIM_TYPE {
 	if (managed)
 	{
 		lastPlan = WitchMovePlan;
-		local wasYielding = lastPlan && (lastPlan.combatYield || lastPlan.holdYield || lastPlan.kind == "yield");
+		local wasYielding = lastPlan && (lastPlan.combatYield || lastPlan.holdYield || lastPlan.kind == "yield" || lastPlan.kind == "probe");
 		plan = BotPlanWitchMove(realDest);
-		if (plan.combatYield || plan.holdYield || plan.kind == "yield")
+		if (plan.combatYield || plan.holdYield || plan.kind == "yield" || plan.kind == "probe")
 		{
 			if (MovePosReal)
 			{
-				if (plan.holdYield && !plan.combatYield && CanReset)
+				if ((plan.holdYield || plan.kind == "probe") && !plan.combatYield && CanReset)
 				{
 					Left4Utils.BotCmdReset(self); // Drop the invalid MOVE, not the walk pace near the Witch.
 					DelayedReset = false;
@@ -2846,6 +2894,8 @@ enum AI_AIM_TYPE {
 			MovePos = dest; // Preserve the order while not issuing a forced MOVE.
 			MovePosReal = null;
 			NeedMove = 0;
+			if (plan.kind == "probe" && plan != lastPlan)
+				L4B.WitchAvoidance.DrawFollowProbe(Origin);
 			return;
 		}
 		if (wasYielding || (plan != lastPlan && plan.retryInside))
