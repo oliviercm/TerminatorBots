@@ -747,6 +747,20 @@
 	// [1/0] The bots will use the old wait behavior from Left4BotsV1 (1) or the new behavior (0)
 	wait_use_v1_behavior = 0
 
-	// [1/0] 1 = If the bot pauses an order due to a nearby witch and the bot is holding a shotgun, he will automatically get ordered to crown that witch
+	// Horizontal Witch avoidance radius for vanilla and scripted movement, plus bot hull clearance.
+	// 0 disables route avoidance; proximity-based order pauses can still occur.
+	witch_avoidance_radius = 140
+
+	// At or above this rage fraction (0.0 to 1.0), close the whole cylinder to entry.
+	witch_avoidance_rage_limit = 0.25
+
+	// A bot inside on a reserved pass walks until this rage fraction, then runs until it exits. 0 disables forced walking.
+	witch_avoidance_walk_rage_limit = 0.30
+
+	// Seconds to draw Witch safety rings and forced movement (0 disables the overlay).
+	witch_avoidance_debug_duration = 0.0
+
+	// [1/0] Automatically order a shotgun bot to crown a Witch when a legacy proximity pause fires.
+	// The travel planner detours or waits instead of starting a proximity pause.
 	witch_autocrown = 1
 }

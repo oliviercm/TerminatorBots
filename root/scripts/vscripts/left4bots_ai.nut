@@ -86,6 +86,9 @@ enum AI_AIM_TYPE {
 	scope.DroppedPrimaries <- {}; // Entity indexes -> Time() of the primary weapons we left on the ground by picking up another primary
 	scope.CurrentOrder <- null;
 	scope.Orders <- [];
+	scope.WitchSightings <- {};
+	scope.WitchMovePlan <- null;
+	scope.WitchVanilla <- { kind = null, point = null, heading = null, nextCheck = 0.0, nextMove = 0.0 };
 	scope.ThrowType <- AI_THROW_TYPE.None;
 	scope.ThrowTarget <- null;
 	scope.ThrowStartedOn <- 0;
@@ -115,6 +118,9 @@ enum AI_AIM_TYPE {
 	scope["BotThink_Defib"] <- AIFuncs.BotThink_Defib;
 	scope["BotThink_Throw"] <- AIFuncs.BotThink_Throw;
 	scope["BotThink_Orders"] <- AIFuncs.BotThink_Orders;
+	scope["BotUsesWitchAvoidance"] <- AIFuncs.BotUsesWitchAvoidance;
+	scope["BotPlanWitchMove"] <- AIFuncs.BotPlanWitchMove;
+	scope["BotThink_WitchVanilla"] <- AIFuncs.BotThink_WitchVanilla;
 	scope["BotThink_Door"] <- AIFuncs.BotThink_Door;
 	scope["BotThink_Misc"] <- AIFuncs.BotThink_Misc;
 	scope["BotManualAttack"] <- AIFuncs.BotManualAttack;
@@ -225,7 +231,10 @@ enum AI_AIM_TYPE {
 
 	LoadWeaponPreferences(bot, scope);
 
+	scope.WitchSightings <- {};
+	scope.WitchVanilla <- { kind = null, point = null, heading = null, nextCheck = 0.0, nextMove = 0.0 };
 	scope["BotThink_Main"] <- AIFuncs.BotThink_Main_L4D1;
+	scope["BotThink_WitchVanilla"] <- AIFuncs.BotThink_WitchVanilla;
 	scope["BotThink_Pickup"] <- AIFuncs.BotThink_Pickup;
 	scope["BotThink_Throw"] <- AIFuncs.BotThink_Throw;
 	scope["BotManualAttack"] <- AIFuncs.BotManualAttack;
@@ -267,6 +276,7 @@ enum AI_AIM_TYPE {
 
 ::Left4Bots.RemoveBotThink <- function (bot)
 {
+	WitchAvoidance.ReleasePass(bot);
 	AddThinkToEnt(bot, null);
 }
 
@@ -1079,6 +1089,7 @@ enum AI_AIM_TYPE {
 	// Can't do anything at the moment
 	if (L4B.SurvivorCantMove(self, Waiting))
 	{
+		L4B.WitchAvoidance.SetCrossingWalk(self, false);
 		if (!CanReset)
 		{
 			CanReset = true; // Now we can safely send RESET commands again
@@ -1159,6 +1170,25 @@ enum AI_AIM_TYPE {
 		}
 	}
 
+	// Finish an admitted scripted crossing before order, pickup, or stuck logic can
+	// replace its MOVE. Advance the waypoints on the main tick, not the order tick.
+	if (MoveType == AI_MOVE_TYPE.Order && MovePos && WitchMovePlan)
+	{
+		local planner = L4B.WitchAvoidance;
+		local insidePass = WitchMovePlan.kind == "detour" && planner.HasInsidePass(self, Origin, CurTime);
+		if (L4B.Settings.witch_avoidance_radius > 0 && (insidePass || (CurrentOrder && planner.BlockerIsStartled(WitchMovePlan))))
+		{
+			BotMoveTo(MovePos);
+			if (WitchMovePlan && WitchMovePlan.kind == "detour" && planner.HasInsidePass(self, Origin, CurTime))
+			{
+				BotManualAttack();
+				return L4B.Settings.bot_think_interval;
+			}
+		}
+		if (!CurrentOrder)
+			BotMoveReset(); // A cancelled order kept only its crossing, not its original destination.
+	}
+
 	if (L4B.Settings.stuck_detection)
 		BotStuckMonitor();
 
@@ -1196,6 +1226,7 @@ enum AI_AIM_TYPE {
 	if (CurTime < HurryUntil) // TODO: Maybe we should also stop high priority moves
 	{
 		// "hurry" command was used
+		BotThink_WitchVanilla();
 		if (FuncI == 5)
 			BotThink_Misc(); // Still need to trigger car alarms
 		return L4B.Settings.bot_think_interval;
@@ -1239,6 +1270,7 @@ enum AI_AIM_TYPE {
 		}
 	}
 
+	BotThink_WitchVanilla();
 	BotManualAttack();
 
 	return L4B.Settings.bot_think_interval;
@@ -1268,6 +1300,7 @@ enum AI_AIM_TYPE {
 	// Can't do anything at the moment
 	if (L4B.SurvivorCantMove(self, Waiting))
 	{
+		L4B.WitchAvoidance.SetCrossingWalk(self, false);
 		if (!CanReset)
 		{
 			CanReset = true; // Now we can safely send RESET commands again
@@ -1336,6 +1369,7 @@ enum AI_AIM_TYPE {
 		}
 	}
 
+	BotThink_WitchVanilla();
 	return L4B.Settings.bot_think_interval;
 }
 
@@ -1367,6 +1401,11 @@ enum AI_AIM_TYPE {
 // Returns true if we are (now) moving for the item
 ::Left4Bots.AIFuncs.BotPickupMoveTo <- function (item, movetype, reason = "pickups")
 {
+	// Don't interrupt a committed pass for an optional item. Pickups within use range
+	// don't need this MOVE and still work.
+	if (WitchVanilla.kind == "detour")
+		return false;
+
 	// The item we are already moving for stays valid even if another bot just claimed it (0.2 s skip_use), we just
 	// wait it out; a *new* item has to be free
 	if (!item || !item.IsValid() || !L4B.IsValidPickup(item, MoveEnt == item))
@@ -2001,12 +2040,12 @@ enum AI_AIM_TYPE {
 			return;
 		}
 
-		if (BotIsInPause(CurrentOrder.CanPause, false, false, CurrentOrder.MaxSeparation, CurrentOrder.DestEnt, L4B.Settings.follow_pause_radius))
+		if (BotIsInPause(CurrentOrder.CanPause, false, false, CurrentOrder.MaxSeparation, CurrentOrder.DestEnt, L4B.Settings.follow_pause_radius, !BotUsesWitchAvoidance()))
 			return;
 	}
 	else
 	{
-		if (BotIsInPause(CurrentOrder.CanPause, CurrentOrder.OrderType == "heal", CurrentOrder.OrderType == "lead", CurrentOrder.MaxSeparation))
+		if (BotIsInPause(CurrentOrder.CanPause, CurrentOrder.OrderType == "heal", CurrentOrder.OrderType == "lead", CurrentOrder.MaxSeparation, null, 150, !BotUsesWitchAvoidance()))
 			return;
 	}
 
@@ -2255,17 +2294,6 @@ enum AI_AIM_TYPE {
 		}
 	}
 
-	local witch = Left4Bots.HasWitchesWithin(Origin, 500, 100);
-	if (witch && witch.IsValid())
-	{
-		local rage = NetProps.GetPropFloat(witch, "m_rage") + NetProps.GetPropFloat(witch, "m_wanderrage");
-		local dist = (Origin - witch.GetOrigin()).Length();
-		if (rage > 0.5 || dist <= 100)
-		{
-			Left4Utils.BotCmdRetreat(self, witch);
-		}
-	}
-
 	local item = Left4Utils.GetInventoryItemInSlot(self, INV_SLOT_MEDKIT);
 	if (item)
 	{
@@ -2491,122 +2519,298 @@ enum AI_AIM_TYPE {
 	return SM_IsStuck;
 }
 
-// Send the MOVE command to reach the given position, but only when really needed
-// force = true to start moving or to force a MOVE command. force = false to keep moving and only send another MOVE command if needed
-::Left4Bots.AIFuncs.BotMoveTo <- function (dest, force = false)
+// Override vanilla movement only when the bot is inside or headed into a Witch's safety zone.
+::Left4Bots.AIFuncs.BotThink_WitchVanilla <- function ()
 {
-	if (!dest)
+	local state = WitchVanilla;
+	// Don't compete with scripted MOVEs, explicit holds, or time-critical team rescues.
+	local idle = MoveType == AI_MOVE_TYPE.None || (MoveType == AI_MOVE_TYPE.Order && Paused != 0);
+	if (!idle || Waiting || !CanReset || L4B.Settings.witch_avoidance_radius <= 0 || !L4B.Witches.len() ||
+		((state.kind || CurTime >= state.nextCheck) && L4B.SurvivorsHeldOrIncapped()))
+	{
+		if (state.kind && CanReset)
+			BotReset();
 		return;
+	}
 
-	if (force || !MovePos)
-		NeedMove = 2;	// For some reason, sometimes, the first MOVE does nothing so let's send at least 2
+	local planner = L4B.WitchAvoidance;
+	local checkedRoute = CurTime >= state.nextCheck || (state.kind && planner.BlockerIsStartled(state)) ||
+		(planner.IsHolding(state) && planner.InsideLiveCylinder(Origin)) ||
+		(state.kind == "detour" && !state.blocked && (Origin - state.point).Length() <= planner.BypassArrival);
+	if (checkedRoute)
+	{
+		state.nextCheck = CurTime + planner.VanillaRecheckTime;
+		local tracked = state.kind && state.blocker && "ent" in state.blocker ? state.blocker.ent : null;
+		local dangers = planner.Observe(self, Origin, CurTime, WitchSightings, null, tracked);
+		local wasYielding = "combatYield" in state && state.combatYield;
+		if (wasYielding)
+		{
+			if (planner.ShouldYieldHold(self, Origin, dangers))
+				return; // Don't reacquire the hold each think while vanilla handles the threat.
+			state.combatYield = false;
+		}
+		local stalled = false;
+		local retry = state.kind != "hold" || CurTime >= state.retryAt;
+		if (state.kind == "detour")
+		{
+			local distance = (Origin - state.route[state.next]).Length();
+			if (distance < state.progressDistance - 6)
+			{
+				state.progressDistance = distance;
+				state.progressAt = CurTime;
+			}
+			stalled = !state.blocked && CurTime - state.progressAt >= 1.4;
+			retry = stalled || (state.blocked && CurTime - state.blockedAt >= 0.4);
+		}
+		local velocity = self.GetVelocity();
+		local intent = null;
+		if (dangers.len())
+		{
+			if (!state.kind)
+			{
+				local humans = L4B.GetOtherAliveHumanSurvivors(UserId);
+				if (wasYielding && "followTarget" in state && state.followTarget)
+					intent = planner.RecoverFollowIntent(Origin, humans, state.followTarget);
+				else
+					intent = planner.FollowIntent(Origin, velocity, humans);
+			}
+			else if ((state.kind == "hold" || (state.kind == "detour" && (state.blocked || stalled))) &&
+				(stalled || CurTime >= state.nextIntentCheck))
+			{
+				intent = planner.RecoverFollowIntent(Origin, L4B.GetOtherAliveHumanSurvivors(UserId), state.followTarget);
+				state.nextIntentCheck = CurTime + 0.35;
+			}
+		}
+		local plan = planner.PlanVanilla(Origin, velocity, dangers, state, self, retry, intent, stalled);
+		if (planner.IsHolding(plan) && !wasYielding && planner.ShouldYieldHold(self, Origin, dangers))
+		{
+			if (state.kind)
+				BotReset();
+			state.combatYield <- true;
+			return;
+		}
+		planner.UpdatePass(self, Origin, plan, dangers, CurTime);
+		if (intent)
+			planner.DrawFollowTarget(intent.target);
+		if (!plan)
+		{
+			if (state.kind)
+				BotReset();
+			return;
+		}
 
-	//lxc fix bot moved hard beacuse of send move cmd too quickly. found this bug when I test "follow" order
-	//lxc don't send move command in short time
-	if (NeedMove <= 0 && ((dest - MovePos).Length() <= 5 || CurTime < NextMoveTime)) // <- This checks if the destination entity moved after the bot started moving towards it and forces a move command to the new entity position if the entity moved
-		return;
+		if (state.kind != plan.kind)
+			L4B.Logger.Debug("[AI]" + self.GetPlayerName() + " - Vanilla Witch route: " + plan.kind);
+		local blocked = "blocked" in plan && plan.blocked;
+		local wasBlocked = state.kind == "detour" && state.blocked;
+		// Revalidate frequently, but never interrupt a running leg just to repeat its MOVE.
+		if (state.kind != plan.kind || blocked != wasBlocked || (plan.point - state.point).Length() > 5 ||
+			(plan.kind == "detour" && (state.next != plan.next || stalled)))
+			state.movePending <- true;
+		if (blocked && !wasBlocked)
+			state.blockedAt <- CurTime;
+		if (plan.kind == "detour" && (state.kind != "detour" || state.route != plan.route || state.next != plan.next || (wasBlocked && !blocked) || stalled))
+		{
+			state.progressAt <- CurTime;
+			state.progressDistance <- (Origin - plan.route[plan.next]).Length();
+		}
+		// Keep a safe hold point instead of moving it forward if vanilla inches toward the Witch.
+		if (plan.kind != "hold" || state.kind != "hold" || planner.RouteConflict([Origin, state.point], dangers, true))
+			state.point = plan.point;
+		if (!state.kind)
+			state.nextIntentCheck <- CurTime;
+		if (!state.kind || intent)
+			state.followTarget <- intent ? intent.target : null;
+		else
+			planner.DrawFollowTarget(state.followTarget);
+		if (retry && plan.kind == "hold")
+			state.retryAt <- CurTime + planner.VanillaHoldRetry;
+		state.kind = plan.kind;
+		state.heading = plan.heading;
+		state.blocker <- plan.blocker;
+		state.route <- "route" in plan ? plan.route : null;
+		state.next <- "next" in plan ? plan.next : 0;
+		state.bypassGoal <- "bypassGoal" in plan ? plan.bypassGoal : null;
+		state.tail <- "tail" in plan ? plan.tail : null;
+		state.blocked <- blocked;
+	}
 
-	if (NetProps.GetPropInt(self, "m_fFlags") & (1 << 5))
-		return;
-
-	// Reset movetype if needed
-	Waiting = false;
-	if (NetProps.GetPropInt(self, "movetype") == 0)
-		NetProps.SetPropInt(self, "movetype", 2);
-	NetProps.SetPropInt(self, "m_afButtonForced", NetProps.GetPropInt(self, "m_afButtonForced") & (~BUTTON_DUCK));
-
-	MovePos = dest;
-	MovePosReal = MovePos;
-
-	//lxc don't send move command in short time
-	NextMoveTime = CurTime + 0.5;
-
-	if (L4B.Settings.moveto_debug_duration > 0)
-		DebugDrawCircle(MovePosReal, Vector(255, 0, 0), 255, 6, true, L4B.Settings.moveto_debug_duration);
-
-	L4B.Logger.Debug("[AI]" + self.GetPlayerName() + " - MOVE -> " + MovePos + " (real: " + MovePosReal + ")");
-
-	Left4Utils.BotCmdMove(self, MovePosReal);
-	DelayedReset = false; // Reset no longer needed as the MOVE replaced the previous one
-
-	NeedMove--;
+	if (state.kind)
+	{
+		local holding = state.kind == "hold" || state.blocked;
+		local sendMove = state.movePending || (holding && CurTime >= state.nextMove);
+		if (sendMove)
+		{
+			Left4Utils.BotCmdMove(self, state.point);
+			state.movePending = false;
+			state.nextMove = CurTime + 0.12; // Only used to refresh a stationary hold.
+			DelayedReset = false;
+			if (L4B.Settings.moveto_debug_duration > 0)
+				DebugDrawCircle(state.point, Vector(255, 180, 0), 255, 6, true, L4B.Settings.moveto_debug_duration);
+		}
+		if (checkedRoute || sendMove)
+		{
+			planner.DrawForcedMove(Origin, state.point, holding ? "hold" : state.kind);
+			planner.DrawBypass(state);
+		}
+	}
 }
 
-// Send the MOVE command to reach the given position, but only when really needed
-// force = true to start moving or to force a MOVE command. force = false to keep moving and only send another MOVE command if needed
-// If the dest pos is not in a nav area, it is moved into the nearest nav area
-::Left4Bots.AIFuncs.BotMoveToNav <- function (dest, force = false)
+// True for scripted travel only; vanilla has no exposed destination and uses its own lookahead.
+::Left4Bots.AIFuncs.BotUsesWitchAvoidance <- function ()
 {
-	if (!dest)
+	return L4B.Settings.witch_avoidance_radius > 0 && CurrentOrder &&
+		(CurrentOrder.DestPos || CurrentOrder.DestEnt || CurrentOrder.OrderType == "lead");
+}
+
+::Left4Bots.AIFuncs.BotPlanWitchMove <- function (goal)
+{
+	local planner = L4B.WitchAvoidance;
+	local previous = WitchMovePlan;
+	local sameOrder = previous && (previous.order == CurrentOrder ||
+		(previous.kind == "detour" && planner.HasInsidePass(self, Origin, CurTime)));
+	local goalChanged = !sameOrder || (goal - previous.goal).Length() > 36;
+	local ignored = CurrentOrder && CurrentOrder.OrderType == "witch" ? CurrentOrder.DestEnt : null;
+	if (!goalChanged && CurTime < previous.nextCheck && !planner.BlockerIsStartled(previous) &&
+		(!planner.IsHolding(previous) || !planner.InsideLiveCylinder(Origin, ignored)) &&
+		(previous.kind != "detour" || (Origin - previous.point).Length() > planner.WaypointRadius))
+		return previous;
+	local tracked = sameOrder && "blocker" in previous && "ent" in previous.blocker ? previous.blocker.ent : null;
+	local dangers = planner.Observe(self, Origin, CurTime, WitchSightings, ignored, tracked);
+	local wasYielding = sameOrder && previous.combatYield;
+	local committed = sameOrder && !wasYielding && previous.kind == "detour" ? previous.point : null;
+	local distance = committed ? (Origin - committed).Length() : 0;
+	local progressed = committed && distance < previous.progressDistance - 6;
+	local stalled = committed && !progressed && CurTime - previous.progressAt >= 1.4;
+	local plan = planner.Plan(Origin, goal, dangers, goalChanged, sameOrder && !wasYielding ? previous : null, self, stalled);
+	plan.retryInside <- stalled && plan.kind == "detour" && planner.InsideCylinder(Origin, dangers);
+	if (plan.kind == "detour")
+	{
+		local restart = !committed || (plan.point - committed).Length() > 5 || plan.retryInside;
+		plan.progressAt <- restart || progressed ? CurTime : previous.progressAt;
+		plan.progressDistance <- restart || progressed ? (Origin - plan.point).Length() : previous.progressDistance;
+	}
+	plan.combatYield <- (planner.IsHolding(plan) || wasYielding) && planner.ShouldYieldHold(self, Origin, dangers);
+	planner.UpdatePass(self, Origin, plan.combatYield ? null : plan, dangers, CurTime);
+	plan.order <- CurrentOrder;
+	plan.goal <- goal;
+	plan.nextCheck <- CurTime + (!plan.combatYield && planner.IsHolding(plan) ? planner.VanillaHoldRetry : planner.RecheckTime);
+	if (!sameOrder || previous.kind != plan.kind)
+		L4B.Logger.Debug("[AI]" + self.GetPlayerName() + " - Witch route: " + plan.kind);
+	WitchMovePlan = plan;
+	return plan;
+}
+
+// Keep the requested goal (MovePos) distinct from the point actually sent to the engine (MovePosReal).
+// force = true starts/refreshes a MOVE. snapToNav is used for destinations that need nav projection.
+::Left4Bots.AIFuncs.BotMoveTo <- function (dest, force = false, snapToNav = false)
+{
+	if (!dest || (NetProps.GetPropInt(self, "m_fFlags") & (1 << 5)))
 		return;
 
-	if (force || !MovePos)
-		NeedMove = 2;	// For some reason, sometimes, the first MOVE does nothing so let's send at least 2
-
-	//lxc fix bot moved hard beacuse of send move cmd too quickly. found this bug when I test "follow" order
-	//lxc don't send move command in short time
-	if (NeedMove <= 0 && ((dest - MovePos).Length() <= 5 || CurTime < NextMoveTime)) // <- This checks if the destination entity moved after the bot started moving towards it and forces a move command to the new entity position if the entity moved
+	if (WitchVanilla.kind)
+	{
+		L4B.WitchAvoidance.ReleasePass(self);
+		WitchVanilla.kind = null;
+		force = true; // Replace the engine command issued by the vanilla guard.
+	}
+	local managed = MoveType == AI_MOVE_TYPE.Order && (BotUsesWitchAvoidance() ||
+		(WitchMovePlan && L4B.Settings.witch_avoidance_radius > 0 && L4B.WitchAvoidance.HasInsidePass(self, Origin, CurTime)));
+	local realDest = dest, lastPlan = null, plan = null, changedPlan = false, refreshHold = false;
+	// Don't project an ordinary, throttled MOVE. A managed MOVE still needs its safety check.
+	if (!managed && !force && MovePos && NeedMove <= 0 && ((dest - MovePos).Length() <= 5 || CurTime < NextMoveTime))
 		return;
 
-	if (NetProps.GetPropInt(self, "m_fFlags") & (1 << 5))
+	if (snapToNav)
+	{
+		// Keep LOS checking here; snapping through a wall can prevent a bot from using a nearby entity.
+		local area = NavMesh.GetNearestNavArea(dest, 120, true, false);
+		if (area)
+		{
+			realDest = L4B.WitchAvoidance.PointOnArea(dest, area);
+			if (L4B.Settings.moveto_debug_duration > 0 && CurTime >= NextMoveTime)
+				area.DebugDrawFilled(0, 0, 255, 255, L4B.Settings.moveto_debug_duration, true);
+		}
+		else if (force || !MovePos)
+			L4B.Logger.Warning("[AI]" + self.GetPlayerName() + " - BotMoveToNav -> " + dest + " - No NavArea found nearby; using the dest pos");
+	}
+
+	if (managed)
+	{
+		lastPlan = WitchMovePlan;
+		plan = BotPlanWitchMove(realDest);
+		if (plan.combatYield || plan.kind == "yield")
+		{
+			if (MovePosReal)
+				BotReset();
+			MovePos = dest; // Preserve the order, but don't compete with vanilla combat movement.
+			MovePosReal = null;
+			NeedMove = 0;
+			return;
+		}
+		if ((lastPlan && (lastPlan.combatYield || lastPlan.kind == "yield")) || (plan != lastPlan && plan.retryInside))
+			force = true;
+		if (plan.kind != "direct")
+			realDest = plan.point;
+		changedPlan = lastPlan ?
+			(lastPlan.kind != plan.kind || (plan.kind == "detour" && (plan.point - lastPlan.point).Length() > 5)) :
+			plan.kind != "direct";
+		// A MOVE to our feet replaces the previous approach without handing the order to vanilla AI.
+		refreshHold = plan.kind == "hold" && CurTime >= NextMoveTime;
+	}
+	else if ("WitchMovePlan" in this && WitchMovePlan)
+	{
+		L4B.WitchAvoidance.ReleasePass(self);
+		WitchMovePlan = null;
+	}
+
+	local detouring = plan && plan.kind == "detour";
+	if (detouring && !force && NeedMove <= 0 && MovePosReal && (realDest - MovePosReal).Length() <= 5)
+	{
+		MovePos = dest; // A moving order target doesn't invalidate the current waypoint command.
+		return;
+	}
+	if (force || !MovePos || changedPlan || (detouring && MovePosReal && (realDest - MovePosReal).Length() > 5))
+		NeedMove = detouring ? 1 : 2; // Keep the legacy second send only for non-detour moves.
+	if (!refreshHold && NeedMove <= 0 && ((dest - MovePos).Length() <= 5 || CurTime < NextMoveTime))
 		return;
 
-	// Reset movetype if needed
 	Waiting = false;
 	if (NetProps.GetPropInt(self, "movetype") == 0)
 		NetProps.SetPropInt(self, "movetype", 2);
 	NetProps.SetPropInt(self, "m_afButtonForced", NetProps.GetPropInt(self, "m_afButtonForced") & (~BUTTON_DUCK));
 
 	MovePos = dest;
-
-	// checkLOS = true -> ignores blocked areas which is bad for c1m2_streets when to press the gunshop button because it gets the previous area that is too far from the button so the bot fails to press the button
-	local area = NavMesh.GetNearestNavArea(MovePos, 120, true, false);
-	// checkLOS = false -> good for c1m2_streets but bad for all the rest because it doesn't check the LOS and gets the area behind the wall if it's closer to the item. RIP c1m2_streets button i guess...
-	//local area = NavMesh.GetNearestNavArea(MovePos, 120, false, false); // checkLOS = false -> ignores blocked areas
-	if (area)
-	{
-		local center = area.GetCenter();
-		local halfX = area.GetSizeX() / 2;
-		local halfY = area.GetSizeY() / 2;
-
-		if (MovePos.x >= center.x - halfX && MovePos.x <= center.x + halfX && MovePos.y >= center.y - halfY && MovePos.y <= center.y + halfY)
-		{
-			// Dest pos is inside the area's 2D bounds
-			MovePosReal = Vector(MovePos.x, MovePos.y, area.GetCenter().z);
-		}
-		else
-		{
-			// It's outside, need to find the closest point inside the area
-			MovePosReal = Vector(Left4Utils.Max(center.x - halfX, Left4Utils.Min(MovePos.x, center.x + halfX)), Left4Utils.Max(center.y - halfY, Left4Utils.Min(MovePos.y, center.y + halfY)), center.z);
-		}
-		MovePosReal = Vector(MovePosReal.x, MovePosReal.y, area.GetZ(MovePosReal)); // Adjust the height at the specified point
-
-		if (L4B.Settings.moveto_debug_duration > 0)
-			area.DebugDrawFilled(0, 0, 255, 255, L4B.Settings.moveto_debug_duration, true);
-	}
-	else
-	{
-		L4B.Logger.Warning("[AI]" + self.GetPlayerName() + " - BotMoveToNav -> " + MovePos + " - No NavArea found nearby; using the dest pos");
-		MovePosReal = MovePos;
-	}
-
-	//lxc don't send move command in short time
+	MovePosReal = realDest;
 	NextMoveTime = CurTime + 0.5;
 
 	if (L4B.Settings.moveto_debug_duration > 0)
 		DebugDrawCircle(MovePosReal, Vector(255, 0, 0), 255, 6, true, L4B.Settings.moveto_debug_duration);
 
 	L4B.Logger.Debug("[AI]" + self.GetPlayerName() + " - MOVE -> " + MovePos + " (real: " + MovePosReal + ")");
-
 	Left4Utils.BotCmdMove(self, MovePosReal);
-	DelayedReset = false; // Reset no longer needed as the MOVE replaced the previous one
+	if (plan && plan.kind != "direct")
+	{
+		L4B.WitchAvoidance.DrawForcedMove(Origin, MovePosReal, plan.kind);
+		L4B.WitchAvoidance.DrawBypass(plan);
+	}
+	DelayedReset = false;
+	if (NeedMove > 0)
+		NeedMove--;
+}
 
-	NeedMove--;
+::Left4Bots.AIFuncs.BotMoveToNav <- function (dest, force = false)
+{
+	BotMoveTo(dest, force, true);
 }
 
 // Reset the MOVE parameters and, if needed, the MOVE itself and the movetype
 ::Left4Bots.AIFuncs.BotMoveReset <- function ()
 {
+	if (MoveType == AI_MOVE_TYPE.Order && "WitchMovePlan" in this && WitchMovePlan && WitchMovePlan.kind == "detour" &&
+		L4B.Settings.witch_avoidance_radius > 0 && L4B.WitchAvoidance.HasInsidePass(self, self.GetOrigin(), Time()))
+		return;
+
 	// Reset the MOVE if needed
 	if (MovePos)
 		BotReset();
@@ -2618,6 +2822,8 @@ enum AI_AIM_TYPE {
 	NetProps.SetPropInt(self, "m_afButtonForced", NetProps.GetPropInt(self, "m_afButtonForced") & (~BUTTON_DUCK));
 
 	// Reset MOVE parameters
+	if ("WitchMovePlan" in this)
+		WitchMovePlan = null;
 	MoveEnt = null;
 	MovePos = null;
 	MovePosReal = null;
@@ -2644,6 +2850,8 @@ enum AI_AIM_TYPE {
 		//if (!isDelayed)
 			Left4Utils.BotCmdReset(self);
 
+		L4B.WitchAvoidance.ReleasePass(self);
+		WitchVanilla.kind = null;
 		DelayedReset = false;
 	}
 	else
@@ -3996,8 +4204,7 @@ enum AI_AIM_TYPE {
 	L4B.Logger.Debug("[AI]" + self.GetPlayerName() + " - Cancelling order: " + L4B.BotOrderToString(CurrentOrder));
 
 	if (MoveType == AI_MOVE_TYPE.Order)
-		BotMoveReset();
-
+		BotMoveReset(); // Inside a reserved pass this leaves the crossing active until exit.
 
 	if (CurrentOrder.OrderType == "scavenge" || CurrentOrder.OrderType == "carry")
 	{
@@ -4129,15 +4336,16 @@ enum AI_AIM_TYPE {
 // followEnt if not null it's the entity we need to follow
 // if followEnt is not null, followRange is the maximum distance from followEnt before we need to move to follow again (we'll stay in Pause if within this range from followEnt)
 // followEnt and followRange have no effect on the logics to start the pause, only for the stop. The pause will be started in BotThink_Orders when we're within DestRadius from our followEnt
+// Scripted travel can leave Witch checks to the route planner; other activities keep the proximity check.
 // Returns true if the bot is in pause, false if not
-::Left4Bots.AIFuncs.BotIsInPause <- function (canStartPause = true, isHealOrder = false, isLeadOrder = false, maxSeparation = 0, followEnt = null, followRange = 150)
+::Left4Bots.AIFuncs.BotIsInPause <- function (canStartPause = true, isHealOrder = false, isLeadOrder = false, maxSeparation = 0, followEnt = null, followRange = 150, checkWitches = true)
 {
 	if (Paused == 0)
 	{
 		// Should we start the pause?
 		if (canStartPause && L4B.Bots.len() >= L4B.Survivors.len())
 		{
-			local r = L4B.BotShouldStartPause(self, UserId, Origin, SM_IsStuck, isHealOrder, isLeadOrder, maxSeparation);
+			local r = L4B.BotShouldStartPause(self, UserId, Origin, SM_IsStuck, isHealOrder, isLeadOrder, maxSeparation, checkWitches);
 			if (r)
 				BotPause(r); // Yes, let's give control back to the vanilla AI
 		}
@@ -4146,8 +4354,7 @@ enum AI_AIM_TYPE {
 	{
 		// Should we stop the pause?
 
-		//if ((!followEnt || (L4B.FlowDistance(UserId, followEnt.GetPlayerUserId()) > followRange) && L4B.BotShouldStopPause(self, UserId, Origin, SM_IsStuck, isHealOrder, isLeadOrder, maxSeparation))
-		if ((!followEnt || (followEnt.GetOrigin() - Origin).Length() > followRange) && L4B.BotShouldStopPause(self, UserId, Origin, SM_IsStuck, isHealOrder, isLeadOrder, maxSeparation))
+		if ((!followEnt || (followEnt.GetOrigin() - Origin).Length() > followRange) && L4B.BotShouldStopPause(self, UserId, Origin, SM_IsStuck, isHealOrder, isLeadOrder, maxSeparation, checkWitches))
 			BotUnPause(); // Yes, unpause and refresh the last MOVE if needed
 	}
 	return (Paused != 0);
@@ -4156,7 +4363,7 @@ enum AI_AIM_TYPE {
 // Starts a pause with the given 'reason'
 ::Left4Bots.AIFuncs.BotPause <- function (reason = true)
 {
-	if (Paused != 0)
+	if (Paused != 0 || (WitchMovePlan && WitchMovePlan.kind == "detour" && L4B.WitchAvoidance.HasInsidePass(self, Origin, CurTime)))
 		return;
 
 	Paused = CurTime;
@@ -4176,6 +4383,7 @@ enum AI_AIM_TYPE {
 // Called when the bot starts the pause
 ::Left4Bots.AIFuncs.BotOnPause <- function (reason = true)
 {
+	WitchMovePlan = null;
 	if (MovePos)
 		BotReset();
 

@@ -473,6 +473,7 @@ IncludeScript("left4bots_settings");
 	Specials.clear();
 	Tanks.clear();
 	Witches.clear();
+	WitchAvoidance.ClearPasses();
 	SurvivorFlow.clear();
 
 	// Remove all the L4D1 bots think functions
@@ -607,7 +608,7 @@ IncludeScript("left4bots_settings");
 // - ent: if should start the pause (ent is the entity of the special infected / tank / witch that is the reason to start the pause)
 // - 1: if should start the pause and the reason is because of a common infected horde
 // - true: if should start the pause for any other reason
-::Left4Bots.BotShouldStartPause <- function (bot, userid, orig, isstuck, isHealOrder = false, isLeadOrder = false, maxSeparation = 0)
+::Left4Bots.BotShouldStartPause <- function (bot, userid, orig, isstuck, isHealOrder = false, isLeadOrder = false, maxSeparation = 0, checkWitches = true)
 {
 	// A black and white bot has to deploy its medkit by itself: the vanilla AI would use pills/adrenaline
 	// instead, so the two AIs would fight over the weapon (kit -> pills -> kit) until the bot gets stuck
@@ -632,9 +633,12 @@ IncludeScript("left4bots_settings");
 	if (tmp)
 		return tmp;
 
-	tmp = HasWitchesWithin(orig, 300, 100);
-	if (tmp)
-		return tmp;
+	if (checkWitches)
+	{
+		tmp = HasWitchesWithin(orig, 300, 100);
+		if (tmp)
+			return tmp;
+	}
 
 	if (HasAngryCommonsWithin(orig, 4, 160, 100))
 		return 1;
@@ -643,15 +647,12 @@ IncludeScript("left4bots_settings");
 }
 
 // Should the bot's AI stop the pause?
-::Left4Bots.BotShouldStopPause <- function (bot, userid, orig, isstuck, isHealOrder = false, isLeadOrder = false, maxSeparation = 0)
+::Left4Bots.BotShouldStopPause <- function (bot, userid, orig, isstuck, isHealOrder = false, isLeadOrder = false, maxSeparation = 0, checkWitches = true)
 {
 	local aw = bot.GetActiveWeapon();
 	// Black and white bots take control back from the vanilla AI in order to deploy their medkit (see BotShouldStartPause)
 	local medkitFirst = BotShouldUseMedkitFirst(bot);
-	if (maxSeparation)
-		return !isstuck && !bot.IsIT() && (!isLeadOrder || Settings.lead_pause_behind_dist == 0 || IsBotAheadOfHumans(userid, Settings.lead_pause_behind_dist)) && (isHealOrder || medkitFirst || !aw || aw.GetClassname() != "weapon_first_aid_kit") && !bot.IsInCombat() && !CheckSeparation_Orders(userid, maxSeparation) && !HasTanksWithin(orig, 800) && (medkitFirst || !BotWillUseMeds(bot)) && !HasVisibleSpecialInfectedWithin(bot, orig, 400) && !HasWitchesWithin(orig, 300, 100) && !SurvivorsHeldOrIncapped();
-	else
-		return !isstuck && !bot.IsIT() && (!isLeadOrder || Settings.lead_pause_behind_dist == 0 || IsBotAheadOfHumans(userid, Settings.lead_pause_behind_dist)) && (isHealOrder || medkitFirst || !aw || aw.GetClassname() != "weapon_first_aid_kit") && !bot.IsInCombat() && !HasTanksWithin(orig, 800) && (medkitFirst || !BotWillUseMeds(bot)) && !HasVisibleSpecialInfectedWithin(bot, orig, 400) && !HasWitchesWithin(orig, 300, 100) && !SurvivorsHeldOrIncapped();
+	return !isstuck && !bot.IsIT() && (!isLeadOrder || Settings.lead_pause_behind_dist == 0 || IsBotAheadOfHumans(userid, Settings.lead_pause_behind_dist)) && (isHealOrder || medkitFirst || !aw || aw.GetClassname() != "weapon_first_aid_kit") && !bot.IsInCombat() && (!maxSeparation || !CheckSeparation_Orders(userid, maxSeparation)) && !HasTanksWithin(orig, 800) && (medkitFirst || !BotWillUseMeds(bot)) && !HasVisibleSpecialInfectedWithin(bot, orig, 400) && (!checkWitches || !HasWitchesWithin(orig, 300, 100)) && !SurvivorsHeldOrIncapped();
 }
 
 // Should the bot's AI use its first aid kit before anything else (pills/adrenaline included)?
@@ -4215,6 +4216,7 @@ Support vanilla weapon preference.
 ::Left4Bots.SurvivorSet = Director.GetSurvivorSet();
 
 IncludeScript("left4bots_defaults");
+IncludeScript("left4bots_witch");
 IncludeScript("left4bots_ai");
 IncludeScript("left4bots_events");
 IncludeScript("left4bots_commands");
