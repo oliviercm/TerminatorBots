@@ -34,7 +34,7 @@
 ::Left4Bots.WitchAvoidance.IsEnabled <- function ()
 {
 	local settings = ::Left4Bots.Settings;
-	return settings.witch_avoidance_enabled && settings.witch_avoidance_radius > 0;
+	return settings.witch_avoidance_enabled == 1 && settings.witch_avoidance_radius > 0;
 }
 
 ::Left4Bots.WitchAvoidance.Contains <- function (pos, danger)
