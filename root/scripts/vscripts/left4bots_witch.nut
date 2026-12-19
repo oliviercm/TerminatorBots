@@ -339,26 +339,24 @@
 	foreach (id, pass in Passes)
 		if (pass.bot == bot && !(id in needed))
 			delete Passes[id];
-	local limit = Left4Utils.Max(0.0, Left4Utils.Min(1.0, ::Left4Bots.Settings.witch_avoidance_walk_rage_limit));
-	local walking = false, running = false;
-	foreach (id, danger in needed)
-	{
-		local inside = Contains(origin, danger);
-		local previous = GetPass(bot, id);
-		if (!previous && id in Passes)
-			continue;
-		// Latch running until exit; a brief dip in rage must not slow the bot again.
-		local run = inside && ((previous && previous.running) || danger.rage >= limit);
-		Passes[id] <- { witch = danger.ent, bot = bot, until = now + PassTTL, radius = danger.radius, running = run };
-		if (inside)
-		{
-			walking = true;
-			running = running || run;
-		}
-	}
+	local walkEnabled = ::Left4Bots.Settings.witch_avoidance_walk != 0;
 	local holding = IsHolding(plan);
 	local moving = plan && plan.kind == "detour" && !holding;
-	SetCrossingWalk(bot, limit > 0 && (holding || (moving && walking && !running)), now);
+	local insidePass = false, noticed = false;
+	foreach (id, danger in needed)
+	{
+		if (id in Passes && !GetPass(bot, id))
+			continue;
+		Passes[id] <- { witch = danger.ent, bot = bot, until = now + PassTTL, radius = danger.radius };
+		if (walkEnabled && moving && Contains(origin, danger))
+		{
+			insidePass = true;
+			// Use the exposed look-at entity as the attention signal, not the
+			// Witch's total rage (which another survivor may be causing).
+			noticed = noticed || NetProps.GetPropEntity(danger.ent, "m_clientLookatTarget") == bot;
+		}
+	}
+	SetCrossingWalk(bot, walkEnabled && (holding || (insidePass && !noticed)), now);
 }
 
 ::Left4Bots.WitchAvoidance.Observe <- function (bot, origin, now, seen, ignored, tracked = null)

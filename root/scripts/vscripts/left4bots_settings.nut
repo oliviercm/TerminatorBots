@@ -754,8 +754,8 @@
 	// At or above this rage fraction (0.0 to 1.0), close the whole cylinder to entry.
 	witch_avoidance_rage_limit = 0.25
 
-	// A bot inside on a reserved pass walks until this rage fraction, then runs until it exits. 0 disables forced walking.
-	witch_avoidance_walk_rage_limit = 0.30
+	// [1/0] Walk while holding or crossing, unless the Witch is looking at the crossing bot.
+	witch_avoidance_walk = 1
 
 	// Seconds to draw Witch safety rings and forced movement (0 disables the overlay).
 	witch_avoidance_debug_duration = 0.0

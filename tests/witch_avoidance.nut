@@ -17,7 +17,7 @@ class Vector {
 ::visibleSpecial <- false;
 ::visibleTank <- false;
 ::Left4Bots <- {
-	Settings = { witch_avoidance_radius = 140, witch_avoidance_rage_limit = 0.25, witch_avoidance_walk_rage_limit = 0.30, tracemask_others = 0, moveto_debug_duration = 0, witch_avoidance_debug_duration = 0.0 },
+	Settings = { witch_avoidance_radius = 140, witch_avoidance_rage_limit = 0.25, witch_avoidance_walk = 1, tracemask_others = 0, moveto_debug_duration = 0, witch_avoidance_debug_duration = 0.0 },
 	Witches = {}, Survivors = {}, L4D1Survivors = {}, AIFuncs = {}, Logger = { Debug = Msg }, SurvivorsHeldOrIncapped = @() false,
 	GetOtherAliveHumanSurvivors = @(userid) [],
 	HasAngryCommonsWithin = @(origin, number, range, height) nearbyCommons >= number,
@@ -30,6 +30,7 @@ class Vector {
 ::witchWanderRage <- 0.0;
 ::witchBurning <- 0;
 ::chasingWitch <- null;
+::witchLookTarget <- null;
 ::commands <- [];
 ::walkButtons <- {};
 ::lines <- [];
@@ -46,6 +47,7 @@ class Vector {
 };
 ::NetProps <- {
 	GetPropInt = @(ent, name) name == "movetype" ? 2 : (name == "m_bIsBurning" ? witchBurning : (name == "m_mobRush" && ent == chasingWitch ? 1 : 0)),
+	GetPropEntity = @(ent, name) name == "m_clientLookatTarget" ? witchLookTarget : null,
 	GetPropFloat = @(ent, name) name == "m_rage" ? witchRage : (name == "m_wanderrage" ? witchWanderRage : 0.0),
 	SetPropInt = function (ent, name, value) {}
 };
@@ -374,15 +376,24 @@ assert(planner.Plan(first.pos, first.pos, duringPass, true, null, first).kind ==
 wallMin = narrowMin;
 wallMax = narrowMax;
 planner.UpdatePass(first, first.pos, finishPass, duringPass, 0.16);
-assert(first in walkButtons, "reserved bot walks inside below 30 percent, even after entry closes at 25 percent");
+assert(first in walkButtons, "reserved bot walks inside when the Witch has no target");
 assert(planner.Observe(second, second.pos, 0.17, {}, null)[0].closed, "the other bot stays outside at the cutoff");
 local paceCommands = commands.len();
-witchWanderRage = 0.30;
+witchWanderRage = 0.70;
+witchLookTarget = second;
 planner.UpdatePass(first, first.pos, finishPass, planner.Observe(first, first.pos, 0.171, {}, null), 0.171);
-assert(!(first in walkButtons) && planner.GetPass(first, 9).running, "at 30 percent release walking without revoking the pass");
+assert(first in walkButtons, "high rage toward another survivor does not make the crossing bot run");
 witchWanderRage = 0.0;
+witchLookTarget = first;
 planner.UpdatePass(first, first.pos, finishPass, planner.Observe(first, first.pos, 0.172, {}, null), 0.172);
-assert(!(first in walkButtons) && commands.len() == paceCommands, "once running, don't slow down or resend MOVE when rage drops");
+assert(!(first in walkButtons) && planner.GetPass(first, 9), "run when the Witch looks at the crossing bot, without revoking its pass");
+witchLookTarget = null;
+planner.UpdatePass(first, first.pos, finishPass, planner.Observe(first, first.pos, 0.173, {}, null), 0.173);
+assert(first in walkButtons && commands.len() == paceCommands, "resume walking when the Witch looks away without resending MOVE");
+Left4Bots.Settings.witch_avoidance_walk = 0;
+planner.UpdatePass(first, first.pos, finishPass, planner.Observe(first, first.pos, 0.174, {}, null), 0.174);
+assert(!(first in walkButtons) && planner.GetPass(first, 9), "disabling walk doesn't change the crossing lease");
+Left4Bots.Settings.witch_avoidance_walk = 1;
 first.pos = finishPass.route.top();
 local afterPass = planner.Observe(first, first.pos, 0.18, {}, null);
 assert(!planner.Contains(first.pos, afterPass[0]) && !afterPass[0].committedInside && afterPass[0].closed,
