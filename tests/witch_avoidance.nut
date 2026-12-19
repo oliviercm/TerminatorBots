@@ -511,7 +511,7 @@ witchRage = 0.25;
 foreach (side in [-1, 1])
 {
 	local followHuman = Human(Vector(-side * 430, 0, 0));
-	local other = Human(Vector(side * 500, 0, 0));
+	local other = Human(Vector(-side * 750, 0, 0));
 	local humans = side < 0 ? [followHuman] : [followHuman, other];
 	Left4Bots.GetOtherAliveHumanSurvivors = @(userid) humans;
 	local approach = Vector(-side * 240, 0, 0);
@@ -550,6 +550,34 @@ foreach (side in [-1, 1])
 	assert(!scope.WitchVanilla.kind && commands.len() == before + 1 && commands.top() == "reset",
 		"the live bot stops holding as soon as its player's new route is safe");
 }
+// Being outside on the safe side can make the human behind the bot's current
+// velocity the better follow target. Don't keep a hold for the old heading.
+local past = Vector(430, 0, 0);
+local across = Human(Vector(-540, 0, 0));
+local sameSide = Human(Vector(535, 0, 0));
+local nearbyHumans = [across];
+Left4Bots.GetOtherAliveHumanSurvivors = @(userid) nearbyHumans;
+scope.Origin = past;
+scope.self.GetVelocity = @() Vector(-240, 0, 0);
+scope.CurTime += 1;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "hold" && scope.WitchVanilla.followTarget == across,
+	"fixture holds while the only human is across the closed cylinder");
+nearbyHumans.append(sameSide);
+scope.CurTime += 0.4;
+scope.BotThink_WitchVanilla();
+assert(!scope.WitchVanilla.kind && !(scope.self in walkButtons), "release when a closer human is reachable on the bot's side");
+local beforeSafeSide = commands.len();
+scope.CurTime += 0.4;
+scope.BotThink_WitchVanilla();
+assert(!scope.WitchVanilla.kind && commands.len() == beforeSafeSide,
+	"don't start another hold merely because velocity is aimed toward the Witch");
+local closed = planner.Observe(scope.self, scope.Origin, scope.CurTime, {}, null);
+local stale = { kind = "detour", blocked = true, point = past, route = [entry], next = 0,
+	heading = Vector(-240, 0, 0), blocker = closed[0], bypassGoal = sameSide.pos, tail = [sameSide.pos] };
+assert(planner.Plan(past, sameSide.pos, closed, false, stale, scope.self).kind == "direct",
+	"the current safe scripted route takes precedence over a blocked old leg");
+
 visibleTank = true;
 assert(planner.ShouldYieldHold(scope.self, entry, [large]), "a visible Tank releases an outside hold");
 assert(!planner.ShouldYieldHold(scope.self, large.pos, [large]), "don't release a bot already inside the cylinder");

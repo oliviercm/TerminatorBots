@@ -422,12 +422,13 @@
 		local inside = PlanInside(bot, origin, dangers, previous, stalled);
 		return inside ? inside : { kind = "yield", point = null };
 	}
-	// Once a scripted move commits to a narrow bypass, finish it instead of rejoining
-	// the estimated path as soon as the first side waypoint has been reached.
+	// Keep a progressing bypass, but don't let a blocked leg take precedence over
+	// a now-clear route from the bot's current position to the scripted goal.
+	local next = null;
 	if (!goalChanged && previous && "route" in previous && previous.route)
 	{
-		local next = PlanVanilla(origin, previous.heading, dangers, previous, bot);
-		if (next && next.kind == "detour")
+		next = PlanVanilla(origin, previous.heading, dangers, previous, bot);
+		if (next && next.kind == "detour" && !IsHolding(next) && !IsHolding(previous) && !stalled)
 			return next;
 	}
 
@@ -438,6 +439,8 @@
 	if (!blocker || (!goalChanged && previous && "route" in previous && previous.route &&
 		(origin - previous.route.top()).Length() <= BypassArrival && route && !RouteConflict(route, RejoinLimits(goal, dangers))))
 		return { kind = "direct", point = goal };
+	if (next && next.kind == "detour")
+		return next;
 
 	// Scripted travel uses the same clearance-first exit search as vanilla following.
 	local heading = Vector(goal.x - origin.x, goal.y - origin.y, 0);
@@ -855,36 +858,52 @@
 }
 
 // Movement while holding belongs to our MOVE, so it can't tell us which human the bot
-// wants to follow. Keep the previous human if reachable, else use the shortest nav route.
-::Left4Bots.WitchAvoidance.RecoverFollowIntent <- function (origin, humans, preferred)
+// wants to follow. Keep the previous human unless a nearer human has a clear
+// route and the previous route would send the bot back into a cylinder.
+::Left4Bots.WitchAvoidance.RecoverFollowIntent <- function (origin, humans, preferred, dangers = null)
 {
 	local start = NavMesh.GetNearestNavArea(origin, 100, true, false);
 	if (!start)
 		return null;
-	local best = null, bestRouteLength = null;
+	local best = null, bestRouteLength = null, old = null, oldLength = null;
+	local clear = null, clearLength = null;
 	foreach (human in humans)
 	{
 		if (!human.IsValid() || human.IsDead() || human.IsDying())
 			continue;
 		local goal = human.GetOrigin();
 		local distance = (goal - origin).Length();
-		if (human != preferred && bestRouteLength != null && distance >= bestRouteLength)
+		if (human != preferred && bestRouteLength != null && distance >= bestRouteLength &&
+			(!dangers || (clearLength != null && distance >= clearLength)))
 			continue;
 		local end = NavMesh.GetNearestNavArea(goal, 120, true, false);
 		local route = BuildRoute(origin, goal, start, end);
 		if (!route)
 			continue;
 		local intent = { target = human, route = route, recovery = true };
-		if (human == preferred)
-			return intent;
 		local length = RouteLength(route);
+		local safe = dangers && !InsideCylinder(origin, dangers) && !RouteConflict(route, dangers);
+		if (human == preferred)
+		{
+			if (!dangers || safe)
+				return intent;
+			old = intent;
+			oldLength = length;
+		}
 		if (bestRouteLength == null || length < bestRouteLength)
 		{
 			best = intent;
 			bestRouteLength = length;
 		}
+		if (safe && (clearLength == null || length < clearLength))
+		{
+			clear = intent;
+			clearLength = length;
+		}
 	}
-	return best;
+	if (clear && clearLength < (old ? oldLength : bestRouteLength))
+		return clear;
+	return old ? old : best;
 }
 
 ::Left4Bots.WitchAvoidance.FollowConflict <- function (route, dangers, lookDistance, requirePast = false)

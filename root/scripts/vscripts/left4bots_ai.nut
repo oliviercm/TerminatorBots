@@ -2577,11 +2577,23 @@ enum AI_AIM_TYPE {
 			else if ((state.kind == "hold" || (state.kind == "detour" && (state.blocked || stalled))) &&
 				(stalled || CurTime >= state.nextIntentCheck))
 			{
-				intent = planner.RecoverFollowIntent(Origin, L4B.GetOtherAliveHumanSurvivors(UserId), state.followTarget);
+				intent = planner.RecoverFollowIntent(Origin, L4B.GetOtherAliveHumanSurvivors(UserId), state.followTarget, dangers);
 				state.nextIntentCheck = CurTime + 0.35;
 			}
 		}
 		local plan = planner.PlanVanilla(Origin, velocity, dangers, state, self, retry, intent, stalled);
+		if (planner.IsHolding(plan) && !planner.IsHolding(state) && !planner.InsideCylinder(Origin, dangers))
+		{
+			// The engine's current velocity can point toward the Witch even when the
+			// human is behind the bot on this side. Verify before starting a hold.
+			local preferred = intent ? intent.target : (state.kind ? state.followTarget : null);
+			local follow = planner.RecoverFollowIntent(Origin, L4B.GetOtherAliveHumanSurvivors(UserId), preferred, dangers);
+			if (follow && !planner.RouteConflict(follow.route, dangers))
+			{
+				intent = follow;
+				plan = null;
+			}
+		}
 		if (planner.IsHolding(plan) && !wasYielding && planner.ShouldYieldHold(self, Origin, dangers))
 		{
 			if (state.kind)
