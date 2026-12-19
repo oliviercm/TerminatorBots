@@ -17,7 +17,7 @@ class Vector {
 ::visibleSpecial <- false;
 ::visibleTank <- false;
 ::Left4Bots <- {
-	Settings = { witch_avoidance_radius = 140, witch_avoidance_rage_limit = 0.25, witch_avoidance_walk = 1, tracemask_others = 0, moveto_debug_duration = 0, witch_avoidance_debug_duration = 0.0 },
+	Settings = { witch_avoidance_enabled = true, witch_avoidance_radius = 140, witch_avoidance_rage_limit = 0.25, witch_avoidance_walk = 1, tracemask_others = 0, moveto_debug_duration = 0, witch_avoidance_debug_duration = 0.0 },
 	Witches = {}, Survivors = {}, L4D1Survivors = {}, AIFuncs = {}, Logger = { Debug = Msg }, SurvivorsHeldOrIncapped = @() false,
 	GetOtherAliveHumanSurvivors = @(userid) [],
 	HasAngryCommonsWithin = @(origin, number, range, height) nearbyCommons >= number,
@@ -176,6 +176,12 @@ class Witch {
 dofile("root/scripts/vscripts/left4bots_witch.nut");
 dofile("root/scripts/vscripts/left4bots_ai.nut");
 local planner = Left4Bots.WitchAvoidance;
+{
+	local fixtureSettings = Left4Bots.Settings;
+	dofile("root/scripts/vscripts/left4bots_settings.nut");
+	assert(Left4Bots.Settings.witch_avoidance_enabled == false && !planner.IsEnabled(), "Witch avoidance is opt-in by default");
+	Left4Bots.Settings = fixtureSettings;
+}
 local danger = { pos = Vector(0, 0, 0), radius = 160 };
 local left = Vector(-320, 0, 0), right = Vector(320, 0, 0);
 assert(planner.Crosses(left, right, danger), "outside endpoints can cross the cylinder");
@@ -1020,4 +1026,25 @@ assert(scope.WitchMovePlan.kind == "hold" && scope.MovePosReal && !planner.GetPa
 scope.CurTime += planner.NoRouteWait + 0.2;
 scope.BotMoveTo(beyond);
 assert(scope.WitchMovePlan.kind == "hold", "a closed lane never falls back to native crossing");
+
+Left4Bots.Settings.witch_avoidance_enabled = false;
+assert(!scope.BotUsesWitchAvoidance(), "disabled scripted travel keeps its normal Witch pause checks");
+scope.BotMoveTo(beyond);
+assert(!scope.WitchMovePlan && scope.MovePosReal == beyond && !(scope.self in walkButtons),
+	"disabling an active hold restores the unchanged scripted destination and releases walk");
+
+Left4Bots.Settings.witch_avoidance_enabled = true;
+scope.MoveType = moveType.None;
+scope.CurTime += 1;
+scope.BotThink_WitchVanilla();
+assert(scope.WitchVanilla.kind == "hold" && scope.self in walkButtons, "enabling allows vanilla avoidance again");
+Left4Bots.Settings.witch_avoidance_enabled = false;
+scope.BotThink_WitchVanilla();
+assert(!scope.WitchVanilla.kind && !(scope.self in walkButtons) && commands.top() == "reset", "disabling releases the vanilla hold immediately");
+{
+	local beforeDisabled = commands.len();
+	scope.CurTime += 1;
+	scope.BotThink_WitchVanilla();
+	assert(commands.len() == beforeDisabled && !scope.WitchVanilla.kind, "disabled vanilla avoidance stays inactive");
+}
 print("Witch avoidance tests passed\n");

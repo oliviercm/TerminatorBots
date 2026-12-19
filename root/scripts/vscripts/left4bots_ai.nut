@@ -1170,14 +1170,27 @@ enum AI_AIM_TYPE {
 		}
 	}
 
+	// A runtime disable must cancel the forced leg, not the underlying order.
+	if (WitchMovePlan && !L4B.WitchAvoidance.IsEnabled())
+	{
+		if (MoveType == AI_MOVE_TYPE.Order && (WitchMovePlan.kind != "direct" || WitchMovePlan.combatYield))
+		{
+			if (MovePosReal)
+				BotReset();
+			MovePosReal = null;
+			NeedMove = 1; // Let the normal order tick send its original destination.
+		}
+		WitchMovePlan = null;
+		L4B.WitchAvoidance.ReleasePass(self);
+	}
+
 	// Finish an admitted scripted crossing before order, pickup, or stuck logic can
 	// replace its MOVE. Advance the waypoints on the main tick, not the order tick.
 	if (MoveType == AI_MOVE_TYPE.Order && MovePos && WitchMovePlan)
 	{
 		local planner = L4B.WitchAvoidance;
 		local insidePass = WitchMovePlan.kind == "detour" && planner.HasInsidePass(self, Origin, CurTime);
-		if (L4B.Settings.witch_avoidance_radius > 0 && (insidePass ||
-			(CurrentOrder && (WitchMovePlan.kind == "probe" || planner.BlockerIsStartled(WitchMovePlan)))))
+		if (insidePass || (CurrentOrder && (WitchMovePlan.kind == "probe" || planner.BlockerIsStartled(WitchMovePlan))))
 		{
 			BotMoveTo(MovePos);
 			if (WitchMovePlan && (WitchMovePlan.kind == "probe" ||
@@ -2528,7 +2541,7 @@ enum AI_AIM_TYPE {
 	local wasHoldYield = state.kind && "holdYield" in state && state.holdYield;
 	// Don't compete with scripted MOVEs, explicit holds, or time-critical team rescues.
 	local idle = MoveType == AI_MOVE_TYPE.None || (MoveType == AI_MOVE_TYPE.Order && Paused != 0);
-	if (!idle || Waiting || !CanReset || L4B.Settings.witch_avoidance_radius <= 0 || !L4B.Witches.len() ||
+	if (!idle || Waiting || !CanReset || !L4B.WitchAvoidance.IsEnabled() || !L4B.Witches.len() ||
 		((state.kind || CurTime >= state.nextCheck) && L4B.SurvivorsHeldOrIncapped()))
 	{
 		if (state.kind && CanReset && !wasHoldYield)
@@ -2780,7 +2793,7 @@ enum AI_AIM_TYPE {
 // True for scripted travel only; vanilla has no exposed destination and uses its own lookahead.
 ::Left4Bots.AIFuncs.BotUsesWitchAvoidance <- function ()
 {
-	return L4B.Settings.witch_avoidance_radius > 0 && CurrentOrder &&
+	return L4B.WitchAvoidance.IsEnabled() && CurrentOrder &&
 		(CurrentOrder.DestPos || CurrentOrder.DestEnt || CurrentOrder.OrderType == "lead");
 }
 
@@ -2854,7 +2867,14 @@ enum AI_AIM_TYPE {
 		force = true; // Replace the engine command issued by the vanilla guard.
 	}
 	local managed = MoveType == AI_MOVE_TYPE.Order && (BotUsesWitchAvoidance() ||
-		(WitchMovePlan && L4B.Settings.witch_avoidance_radius > 0 && L4B.WitchAvoidance.HasInsidePass(self, Origin, CurTime)));
+		(WitchMovePlan && L4B.WitchAvoidance.HasInsidePass(self, Origin, CurTime)));
+	if (!managed && "WitchMovePlan" in this && WitchMovePlan)
+	{
+		if (MoveType == AI_MOVE_TYPE.Order && (WitchMovePlan.kind != "direct" || WitchMovePlan.combatYield))
+			force = true; // Replace a stale hold/detour even if the order's goal hasn't changed.
+		L4B.WitchAvoidance.ReleasePass(self);
+		WitchMovePlan = null;
+	}
 	local realDest = dest, lastPlan = null, plan = null, changedPlan = false, refreshHold = false;
 	// Don't project an ordinary, throttled MOVE. A managed MOVE still needs its safety check.
 	if (!managed && !force && MovePos && NeedMove <= 0 && ((dest - MovePos).Length() <= 5 || CurTime < NextMoveTime))
@@ -2908,11 +2928,6 @@ enum AI_AIM_TYPE {
 		// A MOVE to our feet replaces the previous approach without handing the order to vanilla AI.
 		refreshHold = L4B.WitchAvoidance.IsHolding(plan) && CurTime >= NextMoveTime;
 	}
-	else if ("WitchMovePlan" in this && WitchMovePlan)
-	{
-		L4B.WitchAvoidance.ReleasePass(self);
-		WitchMovePlan = null;
-	}
 
 	local detouring = plan && plan.kind == "detour" && !L4B.WitchAvoidance.IsHolding(plan);
 	if (detouring && !force && !changedPlan && NeedMove <= 0 && MovePosReal && (realDest - MovePosReal).Length() <= 5)
@@ -2958,7 +2973,7 @@ enum AI_AIM_TYPE {
 ::Left4Bots.AIFuncs.BotMoveReset <- function ()
 {
 	if (MoveType == AI_MOVE_TYPE.Order && "WitchMovePlan" in this && WitchMovePlan && WitchMovePlan.kind == "detour" &&
-		L4B.Settings.witch_avoidance_radius > 0 && L4B.WitchAvoidance.HasInsidePass(self, self.GetOrigin(), Time()))
+		L4B.WitchAvoidance.HasInsidePass(self, self.GetOrigin(), Time()))
 		return;
 
 	// Reset the MOVE if needed

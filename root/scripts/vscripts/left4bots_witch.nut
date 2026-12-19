@@ -31,6 +31,12 @@
 	WalkOwners = {}
 };
 
+::Left4Bots.WitchAvoidance.IsEnabled <- function ()
+{
+	local settings = ::Left4Bots.Settings;
+	return settings.witch_avoidance_enabled && settings.witch_avoidance_radius > 0;
+}
+
 ::Left4Bots.WitchAvoidance.Contains <- function (pos, danger)
 {
 	local d = pos - danger.pos;
@@ -344,6 +350,8 @@
 
 ::Left4Bots.WitchAvoidance.HasInsidePass <- function (bot, origin, now)
 {
+	if (!IsEnabled())
+		return false;
 	foreach (id, pass in Passes)
 	{
 		if (pass.bot == bot && now < pass.until && id in ::Left4Bots.Witches && ::Left4Bots.Witches[id] == pass.witch &&
@@ -570,6 +578,8 @@
 
 ::Left4Bots.WitchAvoidance.Observe <- function (bot, origin, now, seen, ignored, tracked = null)
 {
+	if (!IsEnabled())
+		return [];
 	local l4b = ::Left4Bots;
 	local radius = l4b.Settings.witch_avoidance_radius + HullPadding;
 	local rageLimit = Left4Utils.Max(0.0, Left4Utils.Min(1.0, l4b.Settings.witch_avoidance_rage_limit));
