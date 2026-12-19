@@ -966,6 +966,22 @@
 	return null;
 }
 
+// A fresh route to a human on this side can prevent an unnecessary detour or
+// let a finished leg hand off without first reaching the original exit.
+::Left4Bots.WitchAvoidance.CanResumeFollow <- function (origin, intent, blocker, dangers)
+{
+	if (!intent || !blocker || InsideCylinder(origin, dangers))
+		return false;
+	foreach (danger in dangers)
+	{
+		if (danger != blocker && (!("ent" in danger) || !("ent" in blocker) || danger.ent != blocker.ent))
+			continue;
+		local from = origin - danger.pos, to = intent.route.top() - danger.pos;
+		return from.x * to.x + from.y * to.y > 0 && !RouteConflict(intent.route, dangers);
+	}
+	return false;
+}
+
 ::Left4Bots.WitchAvoidance.DrawFollowTarget <- function (target)
 {
 	local duration = ::Left4Bots.Settings.witch_avoidance_debug_duration;
@@ -1108,6 +1124,12 @@
 		}
 	}
 	if (!blocker)
+		return null;
+
+	// Vanilla can briefly move toward the Witch while turning or resuming follow.
+	// Don't turn that velocity sample into a new waypoint if the current nav route
+	// to the human is clear and the bot is already on their side.
+	if (!previous.kind && CanResumeFollow(origin, intent, blocker, dangers))
 		return null;
 
 	if (speed > 1 && retry)

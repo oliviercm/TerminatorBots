@@ -681,4 +681,52 @@ scope.CurTime += 0.01;
 scope.BotThink_WitchVanilla();
 assert(!scope.WitchVanilla.kind && commands.top() == "reset" && !(scope.self in walkButtons),
 	"a chase releases the vanilla hold immediately rather than refreshing its MOVE");
+
+chasingWitch = null;
+Left4Bots.GetOtherAliveHumanSurvivors = @(userid) [sameSide];
+scope.Origin = past;
+local currentDangers = planner.Observe(scope.self, past, scope.CurTime, {}, null);
+local currentBlocker = currentDangers[0];
+assert(!planner.CanResumeFollow(past, { route = [past, large.pos, sameSide.pos] }, currentBlocker, currentDangers),
+	"same-side endpoints alone are not enough when the route still crosses the cylinder");
+assert(!planner.CanResumeFollow(Vector(250, 0, 0), { route = [Vector(250, 0, 0), sameSide.pos] }, currentBlocker, currentDangers),
+	"do not hand off before the bot actually exits the cylinder");
+
+local later = Vector(750, 0, 0);
+foreach (mode in ["progressing", "arrived", "stalled"])
+{
+	local leg = mode == "arrived" ? past : Vector(650, 0, 0);
+	scope.CurTime += 1.5;
+	scope.WitchVanilla = { kind = "detour", blocked = false, blocker = currentBlocker, followTarget = sameSide,
+		heading = travel, point = leg, next = 0, route = [leg, later], bypassGoal = sameSide.pos, tail = [later, sameSide.pos],
+		nextCheck = 0.0, nextIntentCheck = 0.0, movePending = false, nextMove = 0.0,
+		progressDistance = (past - leg).Length(), progressAt = mode == "stalled" ? scope.CurTime - 2.0 : scope.CurTime };
+	local beforeRejoin = commands.len();
+	scope.BotThink_WitchVanilla();
+	if (mode == "progressing")
+		assert(scope.WitchVanilla.kind == "detour" && commands.len() == beforeRejoin, "don't interrupt a running leg on the far side");
+	else
+		assert(!scope.WitchVanilla.kind && commands.len() == beforeRejoin + 1 && commands.top() == "reset",
+			"hand back to vanilla after arrival or an expired leg, instead of sending the remaining waypoint");
+}
+
+// No override yet: a bot on the safe side can still be turning toward the Witch.
+// With open floor, the false trigger can issue a detour rather than a hold.
+hallway = false;
+scope.Origin = Vector(345, 0, 0);
+local inward = Vector(-240, 0, 0);
+scope.self.GetVelocity = @() inward;
+local sideDangers = planner.Observe(scope.self, scope.Origin, scope.CurTime, {}, null);
+local clearFollow = planner.FollowIntent(scope.Origin, inward, [sameSide]);
+assert(clearFollow && planner.PlanVanilla(scope.Origin, inward, sideDangers, state, scope.self, true, clearFollow) == null,
+	"a clear same-side nav route takes priority over an inward velocity sample");
+local wrongFollow = planner.FollowIntent(scope.Origin, inward, [across, sameSide]);
+assert(wrongFollow.target == across && planner.PlanVanilla(scope.Origin, inward, sideDangers, state, scope.self, true, wrongFollow).kind == "detour",
+	"fixture can produce real waypoints when it only considers the human across the Witch");
+Left4Bots.GetOtherAliveHumanSurvivors = @(userid) [across, sameSide];
+scope.CurTime += 1;
+local beforeDetour = commands.len();
+scope.BotThink_WitchVanilla();
+assert(!scope.WitchVanilla.kind && commands.len() == beforeDetour,
+	"check for a closer, reachable same-side human before sending the first detour waypoint");
 print("Witch avoidance tests passed\n");

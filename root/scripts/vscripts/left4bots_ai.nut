@@ -2549,7 +2549,7 @@ enum AI_AIM_TYPE {
 				return; // Don't reacquire the hold each think while vanilla handles the threat.
 			state.combatYield = false;
 		}
-		local stalled = false;
+		local stalled = false, endedLeg = false;
 		local retry = state.kind != "hold" || CurTime >= state.retryAt;
 		if (state.kind == "detour")
 		{
@@ -2559,13 +2559,27 @@ enum AI_AIM_TYPE {
 				state.progressDistance = distance;
 				state.progressAt = CurTime;
 			}
+			// CommandABot doesn't expose the live MOVE state. Arrival or the existing
+			// lack-of-progress timeout is our indication that this leg may be done.
 			stalled = !state.blocked && CurTime - state.progressAt >= 1.4;
+			endedLeg = !state.blocked && (distance <= planner.BypassArrival || stalled);
 			retry = stalled || (state.blocked && CurTime - state.blockedAt >= 0.4);
 		}
 		local velocity = self.GetVelocity();
 		local intent = null;
 		if (dangers.len())
 		{
+			local rejoin = null;
+			if (endedLeg && !planner.InsideCylinder(Origin, dangers))
+			{
+				rejoin = planner.RecoverFollowIntent(Origin, L4B.GetOtherAliveHumanSurvivors(UserId), state.followTarget, dangers);
+				if (planner.CanResumeFollow(Origin, rejoin, state.blocker, dangers))
+				{
+					planner.DrawFollowTarget(rejoin.target);
+					BotReset(); // Clear the override instead of sending another waypoint MOVE.
+					return;
+				}
+			}
 			if (!state.kind)
 			{
 				local humans = L4B.GetOtherAliveHumanSurvivors(UserId);
@@ -2577,18 +2591,21 @@ enum AI_AIM_TYPE {
 			else if ((state.kind == "hold" || (state.kind == "detour" && (state.blocked || stalled))) &&
 				(stalled || CurTime >= state.nextIntentCheck))
 			{
-				intent = planner.RecoverFollowIntent(Origin, L4B.GetOtherAliveHumanSurvivors(UserId), state.followTarget, dangers);
+				intent = rejoin ? rejoin : planner.RecoverFollowIntent(Origin, L4B.GetOtherAliveHumanSurvivors(UserId), state.followTarget, dangers);
 				state.nextIntentCheck = CurTime + 0.35;
 			}
 		}
 		local plan = planner.PlanVanilla(Origin, velocity, dangers, state, self, retry, intent, stalled);
-		if (planner.IsHolding(plan) && !planner.IsHolding(state) && !planner.InsideCylinder(Origin, dangers))
+		local startingHold = planner.IsHolding(plan) && !planner.IsHolding(state);
+		local startingDetour = !state.kind && plan && plan.kind == "detour";
+		if ((startingHold || startingDetour) && !planner.InsideCylinder(Origin, dangers))
 		{
-			// The engine's current velocity can point toward the Witch even when the
-			// human is behind the bot on this side. Verify before starting a hold.
+			// The heading-based guess can miss a closer human behind the bot. Check
+			// for a clear approach before starting either a hold or a forced bypass.
 			local preferred = intent ? intent.target : (state.kind ? state.followTarget : null);
 			local follow = planner.RecoverFollowIntent(Origin, L4B.GetOtherAliveHumanSurvivors(UserId), preferred, dangers);
-			if (follow && !planner.RouteConflict(follow.route, dangers))
+			if (startingHold ? follow && !planner.RouteConflict(follow.route, dangers) :
+				planner.CanResumeFollow(Origin, follow, plan.blocker, dangers))
 			{
 				intent = follow;
 				plan = null;
