@@ -2597,7 +2597,8 @@ enum AI_AIM_TYPE {
 		}
 		local stalled = false, endedLeg = false;
 		local holding = planner.IsHolding(state);
-		local blocker = holding ? planner.CurrentBlocker(state.blocker, dangers) : null;
+		local blocker = state.kind ? planner.CurrentBlocker(state.blocker, dangers) : null;
+		local movingBlocker = state.kind && planner.BlockerHasMotion(state.blocker, blocker);
 		local laneOpened = holding && "blockerClosed" in state && state.blockerClosed && (!blocker || !blocker.closed);
 		local retry = laneOpened || state.kind != "hold" || CurTime >= state.retryAt;
 		if (state.kind == "detour")
@@ -2618,10 +2619,14 @@ enum AI_AIM_TYPE {
 		if (dangers.len())
 		{
 			local rejoin = null;
-			if (endedLeg && !planner.InsideCylinder(Origin, dangers))
+			local recheckMoving = movingBlocker && CurTime >= state.nextIntentCheck;
+			if ((endedLeg || recheckMoving) && !planner.InsideCylinder(Origin, dangers))
 			{
 				rejoin = planner.RecoverFollowIntent(Origin, L4B.GetOtherAliveHumanSurvivors(UserId), state.followTarget, dangers);
-				if (planner.CanResumeFollow(Origin, rejoin, state.blocker, dangers))
+				if (recheckMoving)
+					state.nextIntentCheck = CurTime + 0.35;
+				if ((recheckMoving && rejoin && !rejoin.partial && !planner.RouteConflict(rejoin.route, dangers)) ||
+					(endedLeg && planner.CanResumeFollow(Origin, rejoin, state.blocker, dangers)))
 				{
 					planner.DrawFollowTarget(rejoin.target);
 					BotReset(); // No more waypoint MOVEs; keep walking near the cylinder.
@@ -2763,11 +2768,12 @@ enum AI_AIM_TYPE {
 		{
 			if (holding && !checkedRoute)
 			{
-				local point = planner.HoldPoint(self, Origin, null);
+				local live = planner.LocalLiveCylinders(Origin, null, WitchSightings);
+				local point = planner.HoldPoint(self, Origin, live);
 				if (!point)
 				{
 					Left4Utils.BotCmdReset(self);
-					planner.UpdatePass(self, Origin, null, planner.LocalLiveCylinders(Origin), CurTime);
+					planner.UpdatePass(self, Origin, null, live, CurTime);
 					state.holdYield <- true;
 					state.movePending = false;
 					DelayedReset = false;
@@ -2805,20 +2811,22 @@ enum AI_AIM_TYPE {
 		(previous.kind == "detour" && planner.HasInsidePass(self, Origin, CurTime)));
 	local goalChanged = !sameOrder || (goal - previous.goal).Length() > 36;
 	local ignored = CurrentOrder && CurrentOrder.OrderType == "witch" ? CurrentOrder.DestEnt : null;
-	if (!goalChanged && CurTime < previous.nextCheck && !planner.BlockerIsStartled(previous) &&
+	local tracked = sameOrder && "blocker" in previous && previous.blocker && "ent" in previous.blocker ? previous.blocker.ent : null;
+	local blockerMoved = tracked && tracked.IsValid() && planner.BlockerMoved(previous.blocker, tracked.GetOrigin());
+	if (!goalChanged && CurTime < previous.nextCheck && !planner.BlockerIsStartled(previous) && !blockerMoved &&
 		(!planner.IsHolding(previous) || !planner.InsideLiveCylinder(Origin, ignored)) &&
 		(previous.kind != "detour" || (Origin - previous.point).Length() > planner.WaypointRadius))
 	{
 		// The route cache must not also cache the bot's stationary move target.
 		if (planner.IsHolding(previous) && !previous.combatYield)
 		{
-			previous.holdPoint = planner.HoldPoint(self, Origin, null, ignored);
+			local live = planner.LocalLiveCylinders(Origin, ignored, WitchSightings);
+			previous.holdPoint = planner.HoldPoint(self, Origin, live);
 			previous.holdYield = !previous.holdPoint;
-			planner.ApplyWalkPace(self, Origin, previous.holdYield ? null : previous, planner.LocalLiveCylinders(Origin, ignored), CurTime);
+			planner.ApplyWalkPace(self, Origin, previous.holdYield ? null : previous, live, CurTime);
 		}
 		return previous;
 	}
-	local tracked = sameOrder && "blocker" in previous && "ent" in previous.blocker ? previous.blocker.ent : null;
 	local dangers = planner.Observe(self, Origin, CurTime, WitchSightings, ignored, tracked);
 	local wasYielding = sameOrder && previous.combatYield;
 	local committed = sameOrder && !wasYielding && previous.kind == "detour" ? previous.point : null;
@@ -2845,7 +2853,8 @@ enum AI_AIM_TYPE {
 	planner.UpdatePass(self, Origin, plan.combatYield || plan.holdYield ? null : plan, plan.combatYield ? [] : dangers, CurTime);
 	plan.order <- CurrentOrder;
 	plan.goal <- goal;
-	plan.nextCheck <- CurTime + (plan.kind == "probe" ? planner.VanillaRecheckTime :
+	local movingBlocker = "blocker" in plan && plan.blocker && "forecast" in plan.blocker && plan.blocker.forecast;
+	plan.nextCheck <- CurTime + (plan.kind == "probe" || movingBlocker ? planner.VanillaRecheckTime :
 		(!plan.combatYield && planner.IsHolding(plan) ? planner.VanillaHoldRetry : planner.RecheckTime));
 	if (!sameOrder || previous.kind != plan.kind)
 		L4B.Logger.Debug("[AI]" + self.GetPlayerName() + " - Witch route: " + plan.kind);
@@ -2926,7 +2935,8 @@ enum AI_AIM_TYPE {
 			(lastPlan.kind != plan.kind || L4B.WitchAvoidance.IsHolding(lastPlan) != L4B.WitchAvoidance.IsHolding(plan) ||
 				(plan.kind == "detour" && (plan.point - lastPlan.point).Length() > 5)) : plan.kind != "direct";
 		// A MOVE to our feet replaces the previous approach without handing the order to vanilla AI.
-		refreshHold = L4B.WitchAvoidance.IsHolding(plan) && CurTime >= NextMoveTime;
+		refreshHold = L4B.WitchAvoidance.IsHolding(plan) && (CurTime >= NextMoveTime ||
+			(MovePosReal && (realDest - MovePosReal).Length() > 5));
 	}
 
 	local detouring = plan && plan.kind == "detour" && !L4B.WitchAvoidance.IsHolding(plan);

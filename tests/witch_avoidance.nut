@@ -168,9 +168,12 @@ Left4Utils.GetNavAreasFromBuildPath <- function (start, finish, goal, maxLength,
 };
 class Witch {
 	pos = null;
+	activity = "ACT_TERROR_WITCH_IDLE";
 	constructor(point) { pos = point; }
 	function IsValid() { return true; }
 	function GetOrigin() { return pos; }
+	function GetSequence() { return 0; }
+	function GetSequenceActivityName(seq) { return activity; }
 }
 
 dofile("root/scripts/vscripts/left4bots_witch.nut");
@@ -502,12 +505,76 @@ witchBurning = 0;
 assert(planner.Observe(null, near, 1.9, seen, Left4Bots.Witches[1]).len() == 0, "explicit crown target is ignored even at close range");
 visibility = true;
 
+// A Witch moving across the route should matter before her current ring reaches it.
+{
+	local moving = Witch(Vector(0, 235, 0));
+	Left4Bots.Witches[1] = moving;
+	local sightings = {};
+	local firstSight = planner.Observe(null, left, 2.0, sightings, null);
+	assert(!firstSight[0].forecast && planner.Plan(left, right, firstSight).kind == "direct");
+	moving.pos = Vector(0, 190, 0);
+	local incoming = planner.Observe(null, left, 2.3, sightings, null);
+	assert(!planner.CrossesCylinder(left, right, incoming[0], false) && planner.Crosses(left, right, incoming[0]),
+		"the projected wander step blocks an otherwise clear crossing");
+	assert(!planner.Contains(Vector(0, 0, 0), incoming[0]), "forecast overlap does not count as current occupancy");
+	assert(!planner.Crosses(Vector(-320, 0, 110), Vector(320, 0, 110), incoming[0]), "forecast stays on the Witch's floor");
+	local bypass = planner.Plan(left, right, incoming);
+	assert(bypass.kind == "detour", "a scripted approach detours before the Witch reaches it");
+	moving.pos = Vector(0, 235, 0);
+	local receding = planner.Observe(null, left, 2.6, sightings, null);
+	assert(planner.Plan(left, right, receding, false, bypass).kind == "direct", "discard a safe but obsolete bypass when the Witch turns away");
+	local still = planner.Observe(null, left, 2.9, sightings, null);
+	assert(!still[0].forecast, "a stationary Witch has no motion envelope");
+	moving.pos = Vector(0, 215, 0);
+	assert(planner.Observe(null, left, 3.2, sightings, null)[0].forecast);
+	visibility = false;
+	moving.pos = Vector(0, 280, 0);
+	local occluded = planner.Observe(null, left, 3.5, sightings, null);
+	assert(occluded[0].pos.y == 215 && !occluded[0].forecast, "occlusion retains position but not motion");
+	visibility = true;
+	assert(!planner.Observe(null, left, 3.8, sightings, null)[0].forecast, "reacquire without inferring motion across the visibility gap");
+
+	local probeStart = Vector(-85, 0, 0);
+	moving.pos = Vector(0, 100, 0);
+	sightings.clear();
+	planner.Observe(null, probeStart, 4.0, sightings, null);
+	moving.pos = Vector(0, 70, 0);
+	local probeDangers = planner.Observe(null, probeStart, 4.25, sightings, null);
+	local stationary = { pos = moving.pos, radius = 160, closed = false };
+	assert(planner.CheckProbe(probeStart, travel, stationary, [stationary]),
+		"the stationary body would leave room for the probe");
+	assert(!planner.CheckProbe(probeStart, travel, probeDangers[0], probeDangers),
+		"reject a native crossing that would meet the Witch's projected body");
+	Left4Bots.Witches[1] = Witch(danger.pos);
+}
+
+// Pace is based on posture, not motion, and is independent of route reservation.
+{
+	local bot = Bot(Vector(-180, 0, 0));
+	local witch = Witch(danger.pos);
+	local seated = { ent = witch, pos = witch.pos, radius = danger.radius };
+	foreach (kind in ["detour", "hold", "probe"])
+	{
+		local plan = { kind = kind, point = right, blocker = seated };
+		witch.activity = "ACT_TERROR_WITCH_ANGRY";
+		planner.ApplyWalkPace(bot, bot.pos, plan, [seated], 4.4);
+		assert(bot in walkButtons, "a seated Witch still forces a walking pace");
+		foreach (standing in ["ACT_TERROR_WITCH_WANDER_IDLE", "ACT_TERROR_WITCH_WANDER_WALK", "ACT_TERROR_WITCH_STAND"])
+		{
+			witch.activity = standing;
+			planner.ApplyWalkPace(bot, bot.pos, plan, [seated], 4.5);
+			assert(!(bot in walkButtons), "standing or wandering releases forced walking even while the avoidance plan is active");
+		}
+	}
+}
+
 // Enum constants are local to their source file in standalone Squirrel.
 local moveType = { None = 0, Order = 2, HighPriority = 6 };
 local scope = {
 	L4B = Left4Bots, UserId = 1, self = { GetVelocity = @() Vector(240, 0, 0), GetPlayerName = @() "bot", IsValid = @() true, IsDead = @() false, IsDying = @() false },
 	Origin = near, CurTime = 1.0, MoveType = moveType.None, Paused = 0, Waiting = false,
 	CanReset = true, DelayedReset = false, NeedMove = 0, NextMoveTime = 0, MovePos = null, MovePosReal = null,
+	MoveEnt = null, PickupMoveEnt = null, PickupMoveTime = 0, PickupMoveDist = -1,
 	CurrentOrder = null, WitchMovePlan = null, WitchSightings = {},
 	WitchVanilla = { kind = null, point = null, heading = null, nextCheck = 0.0, nextMove = 0.0 }
 };
@@ -566,6 +633,51 @@ assert(commands.len() == commandCount + 1, "don't resend the second waypoint eit
 Left4Bots.Witches.clear();
 scope.BotThink_WitchVanilla();
 assert(commands.top() == "reset" && scope.WitchVanilla.kind == null, "clear an active override when the Witch disappears");
+
+// Both movement owners should act on a live wander sample and drop the detour on a turn.
+{
+	local moving = Witch(Vector(0, 235, 0));
+	moving.activity = "ACT_TERROR_WITCH_WANDER_WALK";
+	Left4Bots.Witches[1] <- moving;
+	local human = Human(right);
+	Left4Bots.GetOtherAliveHumanSurvivors = @(userid) [human];
+	visibility = true;
+	scope.WitchSightings.clear();
+	scope.Origin = near;
+	scope.CurTime += 1.0;
+	scope.BotThink_WitchVanilla();
+	assert(!scope.WitchVanilla.kind, "vanilla follows freely before the Witch moves toward the route");
+	moving.pos = Vector(0, 190, 0);
+	scope.CurTime += 0.30;
+	scope.BotThink_WitchVanilla();
+	assert(scope.WitchVanilla.kind == "detour" && !(scope.self in walkButtons),
+		"vanilla detours before the moving Witch crosses the route without forcing walk");
+	moving.pos = Vector(0, 235, 0);
+	scope.CurTime += 0.30;
+	scope.BotThink_WitchVanilla();
+	assert(!scope.WitchVanilla.kind && commands.top() == "reset", "vanilla resumes without finishing an obsolete detour");
+
+	scope.MoveType = moveType.Order;
+	scope.WitchSightings.clear();
+	scope.BotMoveTo(right, true);
+	assert(scope.WitchMovePlan.kind == "direct");
+	moving.pos = Vector(0, 190, 0);
+	scope.CurTime += 0.31;
+	scope.BotMoveTo(right);
+	assert(scope.WitchMovePlan.kind == "detour" && scope.MovePosReal != right && !(scope.self in walkButtons),
+		"scripted MOVE replaces the now-unsafe direct command without forcing walk");
+	moving.pos = Vector(0, 218, 0);
+	scope.CurTime += 0.14;
+	assert(scope.CurTime < scope.WitchMovePlan.nextCheck, "fixture changes the blocker before the planned recheck");
+	scope.BotMoveTo(right);
+	assert(scope.WitchMovePlan.kind == "direct" && scope.MovePosReal == right && commands.top() == right,
+		"a moving blocker invalidates the scripted cache and the original MOVE resumes");
+	scope.BotMoveReset();
+	scope.MoveType = moveType.None;
+	scope.WitchSightings.clear();
+	Left4Bots.Witches.clear();
+	Left4Bots.GetOtherAliveHumanSurvivors = @(userid) [];
+}
 
 // Regression: a stationary hold must not retry the original player's position forever.
 // Exercise both sides of the cylinder and both single- and multi-human target selection.

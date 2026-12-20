@@ -757,7 +757,7 @@
 	// At or above this rage fraction (0.0 to 1.0), close the whole cylinder to entry.
 	witch_avoidance_rage_limit = 0.1
 
-	// [1/0] Walk while approaching, holding, or crossing. Run if the Witch looks at the bot already inside.
+	// [1/0] Walk while approaching, holding, or crossing near a sitting Witch. Run if she looks at the bot already inside.
 	witch_avoidance_walk = 1
 
 	// Seconds to draw Witch safety rings and forced movement (0 disables the overlay).
